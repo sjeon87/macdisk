@@ -69,6 +69,34 @@ func Scan(ctx context.Context, homeDir string) ([]CacheTarget, error) {
 	return results, nil
 }
 
+// MeasureTargets returns the total allocated size of the catalog targets with the given IDs.
+// The second result is false when no given ID matches an existing target.
+func MeasureTargets(ctx context.Context, homeDir string, ids []string) (int64, bool) {
+	if len(ids) == 0 {
+		return 0, false
+	}
+	want := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		want[id] = true
+	}
+	var total int64
+	found := false
+	seen := make(map[string]bool)
+	for _, t := range DefaultCatalog(homeDir) {
+		if !want[t.ID] || seen[t.Path] {
+			continue
+		}
+		seen[t.Path] = true
+		scanned := scanTarget(ctx, t)
+		if !scanned.Exists {
+			continue
+		}
+		found = true
+		total += scanned.SizeBytes
+	}
+	return total, found
+}
+
 func scanTarget(ctx context.Context, target CacheTarget) CacheTarget {
 	meta, err := fsutil.Lstat(target.Path)
 	if err != nil {

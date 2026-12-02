@@ -18,6 +18,7 @@ import (
 	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/caches"
+	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/fsutil"
@@ -35,6 +36,8 @@ type Config struct {
 	Deleter         *fsutil.SafeDeleter
 	AppConfig       apps.Config
 	DisableAutoScan bool
+	// DevResolver finds developer tool executables. Nil means the default resolver.
+	DevResolver *devtools.Resolver
 }
 
 type volumeInfoMsg struct {
@@ -154,6 +157,23 @@ func (d *deleteProgressTracker) Get() deleteProgress {
 	return d.p
 }
 
+type devtoolsProgressTracker struct {
+	mu sync.Mutex
+	p  devtools.Progress
+}
+
+func (d *devtoolsProgressTracker) Set(p devtools.Progress) {
+	d.mu.Lock()
+	d.p = p
+	d.mu.Unlock()
+}
+
+func (d *devtoolsProgressTracker) Get() devtools.Progress {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.p
+}
+
 // Model is the root Bubble Tea model for macdisk.
 type Model struct {
 	cfg         Config
@@ -178,10 +198,12 @@ type Model struct {
 	dupes      dupesModel
 	apps       appsModel
 	agents     agentsModel
+	devtools   devtoolsModel
 
 	scanTracker   *scanProgressTracker
 	dupesTracker  *dupesProgressTracker
 	deleteTracker *deleteProgressTracker
+	devTracker    *devtoolsProgressTracker
 	cancels       map[string]context.CancelFunc
 	gens          map[string]int
 }
@@ -208,25 +230,31 @@ func NewModel(cfg Config) Model {
 	if len(cfg.AppConfig.AppDirs) == 0 && cfg.AppConfig.HomeDir == "" {
 		cfg.AppConfig = apps.DefaultConfig(cfg.HomeDir)
 	}
+	if cfg.DevResolver == nil {
+		r := devtools.NewResolver(cfg.HomeDir)
+		cfg.DevResolver = &r
+	}
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
 	sp.Style = lipgloss.NewStyle().Foreground(colorPrimary)
 
 	return Model{
-		cfg:          cfg,
-		activeTab:    cfg.InitialTab,
-		modal:        NewConfirmModal(),
-		spinner:      sp,
-		explorer:     newExplorerModel(cfg.UseApparent),
-		caches:       newCachesModel(),
-		large:        newLargeModel(cfg.UseApparent),
+		cfg:           cfg,
+		activeTab:     cfg.InitialTab,
+		modal:         NewConfirmModal(),
+		spinner:       sp,
+		explorer:      newExplorerModel(cfg.UseApparent),
+		caches:        newCachesModel(),
+		large:         newLargeModel(cfg.UseApparent),
 		dupes:         newDupesModel(),
 		apps:          newAppsModel(),
 		agents:        newAgentsModel(),
+		devtools:      newDevtoolsModel(),
 		scanTracker:   &scanProgressTracker{},
 		dupesTracker:  &dupesProgressTracker{},
 		deleteTracker: &deleteProgressTracker{},
+		devTracker:    &devtoolsProgressTracker{},
 		cancels:       make(map[string]context.CancelFunc),
 		gens:          make(map[string]int),
 	}
@@ -277,7 +305,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.deleting {
 			m.deleteState = m.deleteTracker.Get()
 		}
-		if m.anyScanning() || m.deleting {
+		if m.devtools.phase == devPhaseRunning {
+			m.devtools.progress = m.devTracker.Get()
+		}
+		if m.anyScanning() || m.deleting || m.devtools.phase == devPhaseRunning {
 			return m, scanProgressTickCmd()
 		}
 		return m, nil
@@ -312,6 +343,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.caches.setTargets(msg.Targets, msg.Err)
+		if msg.Err == nil {
+			m.devtools.setCacheSizes(msg.Targets)
+		}
 		return m, nil
 
 	case largeScanDoneMsg:
@@ -357,6 +391,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.deleting = false
 		return m, m.handleDeleteDone(msg)
 
+	case devtoolsDoneMsg:
+		return m, m.handleDevtoolsDone(msg)
+
 	case revealDoneMsg:
 		if msg.Err != nil {
 			m.setToast("Open in Finder failed: "+msg.Err.Error(), true)
@@ -400,6 +437,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		if m.devtools.overlayActive() {
+			cmd := m.devtools.update(msg, &m)
+			return m, cmd
+		}
+
 		if m.showHelp {
 			if msg.String() == "?" || msg.String() == "esc" || msg.String() == "q" {
 				m.showHelp = false
@@ -431,10 +473,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.switchTab(TabApps)
 		case "6":
 			return m, m.switchTab(TabAgents)
+		case "7":
+			return m, m.switchTab(TabDevTools)
 		case "tab":
-			return m, m.switchTab((m.activeTab + 1) % 6)
+			return m, m.switchTab((m.activeTab + 1) % tabCount)
 		case "shift+tab":
-			return m, m.switchTab((m.activeTab + 5) % 6)
+			return m, m.switchTab((m.activeTab + tabCount - 1) % tabCount)
 		}
 
 		var cmd tea.Cmd
@@ -451,6 +495,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = m.apps.update(msg, m.bodyHeight(), &m)
 		case TabAgents:
 			cmd = m.agents.update(msg, m.bodyHeight(), &m)
+		case TabDevTools:
+			cmd = m.devtools.update(msg, &m)
 		}
 		return m, cmd
 	}
@@ -474,6 +520,9 @@ func (m Model) View() string {
 	}
 	if m.modal.Active {
 		return m.modal.View(w, h)
+	}
+	if m.devtools.overlayActive() {
+		return m.devtools.overlayView(w, h, m.spinner)
 	}
 	if m.showHelp {
 		return RenderHelpOverlay(w, h)
@@ -500,6 +549,8 @@ func (m Model) View() string {
 		body = m.apps.view(w, bodyH, m.spinner)
 	case TabAgents:
 		body = m.agents.view(w, bodyH, m.spinner)
+	case TabDevTools:
+		body = m.devtools.view(w, bodyH, m.spinner)
 	}
 
 	out := header + "\n" + body + "\n" + footer
@@ -575,17 +626,29 @@ func (m *Model) renderHeader(width int) string {
 
 	top := joinLeftRight(titleStyle.Render("macdisk"), mutedStyle.Render(volText), width)
 
-	tabs := make([]string, 0, 6)
-	for i := TabExplorer; i <= TabAgents; i++ {
+	tabLine := m.renderTabLine(false)
+	if lipgloss.Width(tabLine) > width {
+		tabLine = m.renderTabLine(true)
+	}
+	tabLine = ansi.Truncate(tabLine, width, "…")
+	return top + "\n" + tabLine
+}
+
+// renderTabLine renders the tab bar. Compact mode uses short labels for narrow terminals.
+func (m *Model) renderTabLine(compact bool) string {
+	tabs := make([]string, 0, tabCount)
+	for i := TabExplorer; i < tabCount; i++ {
 		label := fmt.Sprintf("[%d] %s", int(i)+1, i.String())
+		if compact {
+			label = fmt.Sprintf("%d %s", int(i)+1, i.ShortString())
+		}
 		if i == m.activeTab {
 			tabs = append(tabs, activeTabStyle.Render(label))
 		} else {
 			tabs = append(tabs, inactiveTabStyle.Render(label))
 		}
 	}
-	tabLine := ansi.Truncate(strings.Join(tabs, " "), width, "…")
-	return top + "\n" + tabLine
+	return strings.Join(tabs, " ")
 }
 
 func (m *Model) renderFooter(width int) string {
@@ -594,7 +657,7 @@ func (m *Model) renderFooter(width int) string {
 	case TabExplorer:
 		hints = "Enter/l: open | Backspace/h: up | Space: select | /: filter | s: sort | a: size | m: layout | d: Trash | D: Permanent | ?: help"
 	case TabCaches:
-		hints = "Space: select | S: select SAFE | Enter: inspect | d: Trash | D: Permanent | r: rescan | ?: help"
+		hints = "Space: select | S: select SAFE | Enter: inspect | x: tool command | d: Trash | D: Permanent | r: rescan | ?: help"
 	case TabLarge:
 		hints = "[/]: min size | t: min age | s: sort | a: size | Space: select | o: Finder | d: Trash | D: Permanent | ?: help"
 	case TabDupes:
@@ -603,6 +666,8 @@ func (m *Model) renderFooter(width int) string {
 		hints = "v: apps/orphans | Enter/l: artifacts | Space: toggle | c: data only | d: Trash | D: Permanent | r: rescan | ?: help"
 	case TabAgents:
 		hints = "Enter/l: items | Space: toggle | S: SAFE | t: age | f: kind | s: sort | o: Finder | d: Trash | D: Permanent | r: rescan | ?: help"
+	case TabDevTools:
+		hints = "Space: select | O: SAFE optimize | S: SAFE | u: clear | f: filter | Enter: run | r: refresh | ?: help"
 	}
 
 	statusLine := mutedStyle.Render("Press ? for shortcuts, q to quit.")
@@ -635,6 +700,10 @@ func (m *Model) openDeleteModal(mode fsutil.DeleteMode, tag, title, warning stri
 
 func (m *Model) switchTab(tab Tab) tea.Cmd {
 	m.activeTab = tab
+	// Tool lookup reads only file metadata. It does not scan the disk, so it ignores DisableAutoScan.
+	if tab == TabDevTools && !m.devtools.loaded {
+		m.resolveDevtools()
+	}
 	if m.cfg.DisableAutoScan {
 		return nil
 	}
@@ -670,6 +739,14 @@ func (m *Model) ensureTabLoaded(tab Tab) tea.Cmd {
 	case TabAgents:
 		if !m.agents.loaded && !m.agents.scanning {
 			return m.startAgentsScan()
+		}
+	case TabDevTools:
+		if !m.devtools.loaded {
+			m.resolveDevtools()
+		}
+		// The linked cache sizes come from the Caches scan.
+		if !m.caches.loaded && !m.caches.scanning {
+			return m.startCachesScan()
 		}
 	}
 	return nil
@@ -885,6 +962,85 @@ func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
 		if !m.cfg.DisableAutoScan {
 			cmds = append(cmds, m.startAgentsScan())
 		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// openDevtools switches to the Dev Tools tab. The cursor goes to the first command linked to focusTargetID.
+func (m *Model) openDevtools(focusTargetID string) tea.Cmd {
+	cmd := m.switchTab(TabDevTools)
+	if focusTargetID != "" && !m.devtools.focusTarget(focusTargetID) {
+		m.setToast("No dev tool command for this cache target.", false)
+	}
+	return cmd
+}
+
+// resolveDevtools finds the installed developer tools. It reads only file metadata, so it runs in the update loop.
+func (m *Model) resolveDevtools() {
+	m.devtools.setStatuses(devtools.Resolve(devtools.DefaultCatalog(), *m.cfg.DevResolver))
+	m.devtools.setCacheSizes(m.caches.targets)
+}
+
+// refreshDevtools finds the developer tools again and scans the linked cache sizes again.
+func (m *Model) refreshDevtools() tea.Cmd {
+	m.resolveDevtools()
+	m.setToast(fmt.Sprintf("Found %d of %d dev tool commands.", m.devtools.installedCount(), len(m.devtools.statuses)), false)
+	if m.cfg.DisableAutoScan || m.caches.scanning {
+		return nil
+	}
+	return m.startCachesScan()
+}
+
+func (m *Model) startDevtoolsRun(queue []devtools.Status) tea.Cmd {
+	if len(queue) == 0 {
+		m.devtools.phase = devPhaseList
+		return nil
+	}
+	ctx, _ := m.nextContext("devtools")
+	tracker := m.devTracker
+	home := m.cfg.HomeDir
+	resolver := *m.cfg.DevResolver
+	cmds := append([]devtools.Status(nil), queue...)
+
+	m.devtools.phase = devPhaseRunning
+	m.devtools.progress = devtools.Progress{Total: len(cmds), Command: cmds[0]}
+	tracker.Set(m.devtools.progress)
+
+	run := func() tea.Msg {
+		report, err := devtools.Run(ctx, cmds, devtools.RunOptions{
+			HomeDir:    home,
+			Resolver:   resolver,
+			Measure:    true,
+			ProgressFn: tracker.Set,
+		})
+		return devtoolsDoneMsg{Report: report, Err: err}
+	}
+	return tea.Batch(run, scanProgressTickCmd())
+}
+
+func (m *Model) handleDevtoolsDone(msg devtoolsDoneMsg) tea.Cmd {
+	m.devtools.phase = devPhaseResults
+	m.devtools.report = msg.Report
+	m.devtools.runErr = ""
+	if msg.Err != nil {
+		m.devtools.runErr = msg.Err.Error()
+	}
+	m.devtools.queue = nil
+	m.devtools.selected = make(map[string]bool)
+
+	ok := len(msg.Report.Results) - msg.Report.Failed
+	switch {
+	case msg.Err != nil:
+		m.setToast(fmt.Sprintf("Dev tool run stopped after %d commands: %s", len(msg.Report.Results), msg.Err.Error()), true)
+	case msg.Report.Failed > 0:
+		m.setToast(fmt.Sprintf("Ran %d dev tool commands (%s freed). Failed: %d", ok, format.FormatBytes(msg.Report.FreedBytes), msg.Report.Failed), true)
+	default:
+		m.setToast(fmt.Sprintf("Ran %d dev tool commands (%s freed).", ok, format.FormatBytes(msg.Report.FreedBytes)), false)
+	}
+
+	cmds := []tea.Cmd{fetchVolumeCmd(m.cfg.VolumePath)}
+	if !m.cfg.DisableAutoScan {
+		cmds = append(cmds, m.startCachesScan())
 	}
 	return tea.Batch(cmds...)
 }

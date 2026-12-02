@@ -10,6 +10,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeon/macdisk/internal/caches"
+	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/fsutil"
 )
@@ -135,6 +136,12 @@ func (c *cachesModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd
 			return nil
 		}
 		app.openDeleteModal(fsutil.ModePermanent, "caches", "Delete Cache Items Permanently", "Permanent delete removes cache data without using Trash.", targets)
+	case "x":
+		focus := ""
+		if c.cursor >= 0 && c.cursor < len(c.targets) {
+			focus = c.targets[c.cursor].ID
+		}
+		return app.openDevtools(focus)
 	case "r":
 		return app.startCachesScan()
 	}
@@ -376,6 +383,9 @@ func (c *cachesModel) view(width, height int, spin spinner.Model) string {
 		t := c.targets[c.cursor]
 		detailLines = append(detailLines, ansi.Truncate(titleStyle.Render(t.Name)+"  "+mutedStyle.Render(format.SanitizeDisplay(t.Path)), innerW, "…"))
 		detailLines = append(detailLines, format.TruncateEnd(t.Description, innerW))
+		if cmds := linkedDevtoolCommands(t.ID); len(cmds) > 0 {
+			detailLines = append(detailLines, mutedStyle.Render(format.TruncateEnd("Tool command (press x): "+strings.Join(cmds, ", "), innerW)))
+		}
 		if len(t.Children) > 0 {
 			var topNames []string
 			lim := 3
@@ -395,6 +405,20 @@ func (c *cachesModel) view(width, height int, spin spinner.Model) string {
 	detailBox := panelBorderStyle.Width(innerW).Height(maxDetailLines).Render(strings.Join(detailLines, "\n"))
 
 	return topLine + "\n" + listBox + "\n" + detailBox
+}
+
+// linkedDevtoolCommands returns the command lines of the dev tool commands linked to a cache target.
+func linkedDevtoolCommands(targetID string) []string {
+	var out []string
+	for _, c := range devtools.DefaultCatalog() {
+		for _, id := range c.CacheTargetIDs {
+			if id == targetID {
+				out = append(out, c.CommandLine())
+				break
+			}
+		}
+	}
+	return out
 }
 
 func (c *cachesModel) viewChildren(width, height int) string {

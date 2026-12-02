@@ -5,11 +5,18 @@
 ## Features
 
 - **Explorer and Squarified Treemap**: Scans directory trees in parallel with APFS block accounting and hardlink deduplication. Displays a folder list alongside a proportional treemap.
-- **Mac and Developer Cache Cleaner**: Scans Xcode, Homebrew, npm, pnpm, Yarn, Bun, pip, uv, Cargo, Go, Gradle, CocoaPods, and Playwright caches. Also scans User Logs, User Caches, and Trash without duplicate counts.
+- **Mac and Developer Cache Cleaner**: Scans Xcode, Homebrew, npm, pnpm, Yarn, Bun, pip, uv, PDM, Pipenv, Cargo, Go, Gradle, CocoaPods, Playwright, Dart pub, ccache, Lima, and Colima caches. Also scans User Logs, User Caches, and Trash without duplicate counts.
 - **Large and Old File Finder**: Filters files by minimum size and age. Ranks files by size, age, or stale score.
 - **Duplicate File Finder**: Compares files through a four-stage pipeline (file size, partial hash, and full SHA-256 hash). Skips hardlinks and symlinks.
 - **App Uninstaller and Leftover Cleaner**: Reads `Info.plist` files to link `/Applications` and `~/Applications` bundles with `~/Library` data. Identifies orphaned reverse-DNS folders from deleted apps.
 - **AI Agent Session Analyzer and Cleaner**: Inspects Codex, Antigravity, Gemini CLI, Hermes, Claude Code, OpenCode, Windsurf, Cursor, Claude Desktop, Copilot, and Pi directories. Separates cleanable sessions, caches, logs, and snapshots from protected databases and config files.
+- **Dev Tools Tab**: Runs the built-in optimize and prune commands of developer tools. The catalog has 38 commands in four groups:
+  - Package managers: Homebrew, npm, pnpm, Yarn, Bun, pip, uv, PDM, Pipenv, Conda (also Mamba and Micromamba), RubyGems, Composer, CocoaPods, mise, and Nix.
+  - Languages and build tools: Go, Cargo, Deno, Flutter and Dart, Gradle, ccache, and Playwright.
+  - Containers and VMs: Docker, Podman, Lima, and Colima.
+  - Apple developer tools: Xcode simulators.
+
+  Each tool knows its own cache layout. For example, `pnpm store prune` removes only packages that no project uses. macdisk measures the linked cache folders before and after each command.
 
 ## Build and Install
 
@@ -39,7 +46,7 @@ Launch the interactive TUI with `./bin/macdisk` or `./bin/macdisk [path]`.
 
 | Key | Scope | Action |
 |---|---|---|
-| `1`..`6` | Global | Switch to Explorer, Caches, Large, Duplicates, Apps, or Agents |
+| `1`..`7` | Global | Switch to Explorer, Caches, Large, Duplicates, Apps, Agents, or Dev Tools |
 | `Tab` / `Shift+Tab` | Global | Cycle through tabs |
 | `?` | Global | Toggle help overlay |
 | `q` / `Ctrl+C` | Global | Cancel active scans and quit |
@@ -53,6 +60,10 @@ Launch the interactive TUI with `./bin/macdisk` or `./bin/macdisk [path]`.
 | `S` | Caches / Agents | Select all `SAFE` targets or agent items |
 | `[` / `]` / `t` | Large / Dupes / Agents | Adjust minimum size or age filter |
 | `f` | Agents | Cycle kind filter (`All`, `Sessions`, `Caches & Logs`, `Snapshots`) |
+| `x` | Caches | Go to the Dev Tools tab. The cursor goes to the command for the current cache target. |
+| `O` / `S` | Dev Tools | Select all `SAFE` optimize commands, or all `SAFE` commands |
+| `f` / `r` | Dev Tools | Cycle filter (`All`, `Ready`, `Optimize`, `Purge`), or find the tools again |
+| `Enter` / `Esc` | Dev Tools | Confirm and run selected commands. `Esc` cancels a running command. |
 | `k` / `K` | Duplicates | Mark all copies except oldest or newest |
 | `v` / `c` | Apps | Switch apps or orphans, or select Library data only |
 | `o` | Explorer / Large / Dupes / Agents | Reveal item in Finder |
@@ -95,6 +106,12 @@ Run `./bin/macdisk --help` to inspect all options.
 ./bin/macdisk agents clean --safe --dry-run
 ./bin/macdisk agents clean --agent codex --older-than 30d --dry-run
 
+# Run the built-in cleanup commands of developer tools
+./bin/macdisk devtools                              # list commands and installed tools
+./bin/macdisk devtools run --optimize --dry-run     # plan safe optimize commands
+./bin/macdisk devtools run brew-cleanup pnpm-store-prune
+./bin/macdisk devtools run --safe --yes --json
+
 # Move paths to Trash safely
 ./bin/macdisk trash /path/to/old-file --dry-run
 ```
@@ -105,3 +122,16 @@ Run `./bin/macdisk --help` to inspect all options.
 2. **Permanent Delete Confirmation**: Permanent deletion requires `--permanent` in the CLI or typing `DELETE` in the TUI dialog.
 3. **Protected Paths**: `SafeDeleter` rejects `/`, `/System`, `/Applications`, `/Library`, `/Users`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/dev`, `/Volumes`, and top-level user directories (`~`, `~/Library`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`, `~/.Trash`).
 4. **Full Disk Access**: macOS restricts access to protected user folders such as `~/Library/Mail` and `~/Library/Messages`. `macdisk` counts permission errors and continues scanning. Grant Full Disk Access to your terminal application in System Settings if you need complete coverage.
+
+## Dev Tool Command Kinds
+
+Each dev tool command has a kind and a safety level.
+
+| Kind | Effect | Examples |
+|---|---|---|
+| `OPTIMIZE` | Removes only stale or unused data. The warm cache stays. | `brew cleanup`, `npm cache verify`, `pnpm store prune`, `uv cache prune`, `ccache --cleanup`, `nix-store --optimise`, `docker image prune --force` |
+| `PURGE` | Removes the full cache. The tool downloads or builds the data again. | `npm cache clean --force`, `go clean -cache`, `pip3 cache purge`, `pdm cache clear`, `colima prune --force` |
+
+`CAUTION` commands can remove data that you cannot get back easily: `brew autoremove`, `go clean -modcache`, `flutter pub cache clean --force`, `playwright uninstall --all`, `docker system prune --force`, `podman system prune --force`, `gem cleanup`, `mise --yes prune`, and `nix-collect-garbage --delete-old`. Only `--all` or an explicit ID selects them in the CLI. In the TUI, `O` and `S` do not select them.
+
+macdisk runs each command from your home folder, without a terminal input, with `HOMEBREW_NO_AUTO_UPDATE=1`, and with a 20-minute time limit (`--timeout`). A failed command does not stop the next command. The freed size counts only the linked cache folders, so Docker and other tools without a linked folder show `-`.

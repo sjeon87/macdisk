@@ -101,7 +101,7 @@ func TestTUINavigationTabSwitchAndHelp(t *testing.T) {
 		t.Fatalf("narrow view missing file entry")
 	}
 
-	// Switch across all 6 tabs.
+	// Switch across all 7 tabs.
 	for _, tc := range []struct {
 		key  rune
 		want string
@@ -111,6 +111,7 @@ func TestTUINavigationTabSwitchAndHelp(t *testing.T) {
 		{'4', "Duplicate Files"},
 		{'5', "Apps & Leftovers"},
 		{'6', "AI Agent Sessions & Caches"},
+		{'7', "Developer Tool Commands"},
 		{'1', "Explorer"},
 	} {
 		next, _ = m.Update(keyRune(tc.key))
@@ -345,6 +346,8 @@ func TestTUILayoutFitsTerminalBounds(t *testing.T) {
 		TotalSessions:  1,
 	}, nil)
 
+	m.resolveDevtools()
+
 	sizes := []struct{ w, h int }{
 		{80, 24},
 		{100, 28},
@@ -353,7 +356,7 @@ func TestTUILayoutFitsTerminalBounds(t *testing.T) {
 	for _, sz := range sizes {
 		next, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
 		m = next.(Model)
-		for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents} {
+		for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents, TabDevTools} {
 			m.activeTab = tab
 			assertViewFitsBounds(t, fmt.Sprintf("%s_%dx%d", tab.String(), sz.w, sz.h), m.View(), sz.w, sz.h)
 		}

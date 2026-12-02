@@ -6,7 +6,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Tab identifies one of the six main views in the TUI.
+// Tab identifies one of the seven main views in the TUI.
 type Tab int
 
 const (
@@ -16,7 +16,11 @@ const (
 	TabDupes
 	TabApps
 	TabAgents
+	TabDevTools
 )
+
+// tabCount is the number of main views.
+const tabCount = TabDevTools + 1
 
 // ParseTab parses a tab name string into a Tab value.
 func ParseTab(name string) (Tab, bool) {
@@ -33,6 +37,8 @@ func ParseTab(name string) (Tab, bool) {
 		return TabApps, true
 	case "agents", "agent", "ai":
 		return TabAgents, true
+	case "devtools", "dev", "tools", "dev-tools":
+		return TabDevTools, true
 	default:
 		return TabExplorer, false
 	}
@@ -53,8 +59,24 @@ func (t Tab) String() string {
 		return "Apps"
 	case TabAgents:
 		return "Agents"
+	case TabDevTools:
+		return "Dev Tools"
 	default:
 		return "Explorer"
+	}
+}
+
+// ShortString returns the compact label for a Tab. The tab bar uses it in narrow terminals.
+func (t Tab) ShortString() string {
+	switch t {
+	case TabLarge:
+		return "Large"
+	case TabDupes:
+		return "Dupes"
+	case TabDevTools:
+		return "Dev"
+	default:
+		return t.String()
 	}
 }
 
@@ -64,7 +86,7 @@ func RenderHelpOverlay(width, height int) string {
 		titleStyle.Render("macdisk Keyboard Shortcuts"),
 		"",
 		normalTextStyle.Render("Global"),
-		"  1..6        Switch tab",
+		"  1..7        Switch tab",
 		"  Tab/S-Tab   Cycle tabs",
 		"  ?           Toggle help",
 		"  q / Ctrl+C  Quit",
@@ -83,6 +105,7 @@ func RenderHelpOverlay(width, height int) string {
 		"  Space / S   Toggle item / select SAFE targets",
 		"  Enter / Esc Inspect target children / return",
 		"  d / D / r   Move to Trash / Permanent delete / rescan",
+		"  x           Open the tool command for this target in Dev Tools",
 		"",
 		normalTextStyle.Render("Large & Old"),
 		"  [ / ] / t   Change min size / cycle min age",
@@ -110,6 +133,13 @@ func RenderHelpOverlay(width, height int) string {
 		"  t / f / s   Cycle min age / kind filter / sort",
 		"  o / d / D   Reveal in Finder / Move to Trash / Permanent delete",
 		"  r           Rescan AI agent directories",
+		"",
+		normalTextStyle.Render("Dev Tools"),
+		"  Space / u   Toggle command / clear selection",
+		"  O / S       Select SAFE optimize commands / all SAFE commands",
+		"  f / r       Cycle filter (All, Ready, Optimize, Purge) / refresh",
+		"  Enter       Confirm and run selected commands",
+		"  Esc         Cancel a running command",
 		"",
 		mutedStyle.Render("Press ? or Esc to close help."),
 	}, "\n")
