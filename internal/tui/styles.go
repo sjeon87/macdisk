@@ -5,7 +5,8 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/mattn/go-runewidth"
+	"github.com/charmbracelet/x/ansi"
+	"github.com/rivo/uniseg"
 
 	"github.com/jeon/macdisk/internal/caches"
 	"github.com/jeon/macdisk/internal/format"
@@ -13,12 +14,14 @@ import (
 )
 
 var (
-	colorPrimary = lipgloss.AdaptiveColor{Light: "#0369A1", Dark: "#38BDF8"}
-	colorAccent  = lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#2DD4BF"}
-	colorMuted   = lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"}
-	colorBorder  = lipgloss.AdaptiveColor{Light: "#CBD5E1", Dark: "#334155"}
-	colorSurface = lipgloss.AdaptiveColor{Light: "#F1F5F9", Dark: "#1E293B"}
-	colorText    = lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#F8FAFC"}
+	colorPrimary    = lipgloss.AdaptiveColor{Light: "#0369A1", Dark: "#38BDF8"}
+	colorAccent     = lipgloss.AdaptiveColor{Light: "#0F766E", Dark: "#2DD4BF"}
+	colorMuted      = lipgloss.AdaptiveColor{Light: "#64748B", Dark: "#94A3B8"}
+	colorBorder     = lipgloss.AdaptiveColor{Light: "#CBD5E1", Dark: "#334155"}
+	colorSurface    = lipgloss.AdaptiveColor{Light: "#F1F5F9", Dark: "#1E293B"}
+	colorText       = lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#F8FAFC"}
+	colorSelectedBg = lipgloss.AdaptiveColor{Light: "#DBEAFE", Dark: "#1E3A5F"}
+	colorSelectedFg = lipgloss.AdaptiveColor{Light: "#0F172A", Dark: "#F8FAFC"}
 
 	colorSafe    = lipgloss.AdaptiveColor{Light: "#15803D", Dark: "#4ADE80"}
 	colorCaution = lipgloss.AdaptiveColor{Light: "#B45309", Dark: "#FBBF24"}
@@ -36,8 +39,8 @@ var (
 
 	selectedRowStyle = lipgloss.NewStyle().
 				Bold(true).
-				Background(colorSurface).
-				Foreground(colorPrimary)
+				Background(colorSelectedBg).
+				Foreground(colorSelectedFg)
 
 	checkedMarkStyle = lipgloss.NewStyle().
 				Bold(true).
@@ -122,8 +125,57 @@ func RenderSafetyBadge(level caches.SafetyLevel) string {
 	}
 }
 
+// RenderSafetyBadgeSelected returns a colored status tag with the selected row background.
+func RenderSafetyBadgeSelected(level caches.SafetyLevel) string {
+	switch level {
+	case caches.SafetySafe:
+		return badgeSafeStyle.Background(colorSelectedBg).Render("[SAFE]   ")
+	case caches.SafetyCaution:
+		return badgeCautionStyle.Background(colorSelectedBg).Render("[CAUTION]")
+	case caches.SafetyTrash:
+		return badgeTrashStyle.Background(colorSelectedBg).Render("[TRASH]  ")
+	default:
+		return mutedStyle.Bold(true).Background(colorSelectedBg).Render("[OTHER]  ")
+	}
+}
+
+// RenderCheckedMark renders a checkbox token with optional selection background.
+func RenderCheckedMark(checked, selected bool) string {
+	if selected {
+		if checked {
+			return checkedMarkStyle.Background(colorSelectedBg).Render("[x]")
+		}
+		return selectedRowStyle.Render("[ ]")
+	}
+	if checked {
+		return checkedMarkStyle.Render("[x]")
+	}
+	return "[ ]"
+}
+
+// RenderFullWidthRow clamps content to width and pads selected rows with the selection background.
+func RenderFullWidthRow(width int, selected bool, content string) string {
+	if width <= 0 {
+		return ""
+	}
+	clamped := ansi.Truncate(content, width, "")
+	if !selected {
+		return clamped
+	}
+	pad := width - lipgloss.Width(clamped)
+	if pad > 0 {
+		return clamped + selectedRowStyle.Render(strings.Repeat(" ", pad))
+	}
+	return clamped
+}
+
 // RenderBar draws a horizontal proportional bar with fixed width.
 func RenderBar(ratio float64, width int) string {
+	return RenderBarWithSelection(ratio, width, false)
+}
+
+// RenderBarWithSelection draws a proportional bar with optional selected row background.
+func RenderBarWithSelection(ratio float64, width int, selected bool) string {
 	if width <= 0 {
 		return ""
 	}
@@ -148,9 +200,14 @@ func RenderBar(ratio float64, width int) string {
 	} else if ratio >= 0.75 {
 		fillStyle = barWarnStyle
 	}
+	emptyStyle := barEmptyStyle
+	if selected {
+		fillStyle = fillStyle.Background(colorSelectedBg)
+		emptyStyle = emptyStyle.Background(colorSelectedBg)
+	}
 
 	return fillStyle.Render(strings.Repeat("█", filled)) +
-		barEmptyStyle.Render(strings.Repeat("░", empty))
+		emptyStyle.Render(strings.Repeat("░", empty))
 }
 
 // TileColor selects a consistent terminal color for a treemap item.
@@ -178,7 +235,7 @@ func TileColor(item treemap.Item, isOther bool) lipgloss.Color {
 }
 
 type treemapCell struct {
-	ch    rune
+	str   string
 	skip  bool
 	style lipgloss.Style
 }
@@ -198,7 +255,7 @@ func RenderTreemap(tiles []treemap.Tile, width, height int, selectedID string) s
 	for y := 0; y < height; y++ {
 		row := make([]treemapCell, width)
 		for x := 0; x < width; x++ {
-			row[x] = treemapCell{ch: ' ', style: defaultStyle}
+			row[x] = treemapCell{str: " ", style: defaultStyle}
 		}
 		grid[y] = row
 	}
@@ -226,7 +283,7 @@ func RenderTreemap(tiles []treemap.Tile, width, height int, selectedID string) s
 				if !stylesEqual(grid[y][x].style, curStyle) {
 					break
 				}
-				run.WriteRune(grid[y][x].ch)
+				run.WriteString(grid[y][x].str)
 				x++
 			}
 			b.WriteString(curStyle.Render(run.String()))
@@ -254,23 +311,23 @@ func drawTile(grid [][]treemapCell, maxW, maxH int, tile treemap.Tile, selected 
 	}
 
 	if tile.W >= 3 && tile.H >= 3 {
-		tl, tr, bl, br, hz, vt := '┌', '┐', '└', '┘', '─', '│'
+		tl, tr, bl, br, hz, vt := "┌", "┐", "└", "┘", "─", "│"
 		if selected {
-			tl, tr, bl, br, hz, vt = '┏', '┓', '┗', '┛', '━', '┃'
+			tl, tr, bl, br, hz, vt = "┏", "┓", "┗", "┛", "━", "┃"
 		}
-		grid[y0][x0] = treemapCell{ch: tl, style: borderStyle}
-		grid[y0][x1] = treemapCell{ch: tr, style: borderStyle}
-		grid[y1][x0] = treemapCell{ch: bl, style: borderStyle}
-		grid[y1][x1] = treemapCell{ch: br, style: borderStyle}
+		grid[y0][x0] = treemapCell{str: tl, style: borderStyle}
+		grid[y0][x1] = treemapCell{str: tr, style: borderStyle}
+		grid[y1][x0] = treemapCell{str: bl, style: borderStyle}
+		grid[y1][x1] = treemapCell{str: br, style: borderStyle}
 		for x := x0 + 1; x < x1; x++ {
-			grid[y0][x] = treemapCell{ch: hz, style: borderStyle}
-			grid[y1][x] = treemapCell{ch: hz, style: borderStyle}
+			grid[y0][x] = treemapCell{str: hz, style: borderStyle}
+			grid[y1][x] = treemapCell{str: hz, style: borderStyle}
 		}
 		for y := y0 + 1; y < y1; y++ {
-			grid[y][x0] = treemapCell{ch: vt, style: borderStyle}
-			grid[y][x1] = treemapCell{ch: vt, style: borderStyle}
+			grid[y][x0] = treemapCell{str: vt, style: borderStyle}
+			grid[y][x1] = treemapCell{str: vt, style: borderStyle}
 			for x := x0 + 1; x < x1; x++ {
-				grid[y][x] = treemapCell{ch: ' ', style: textStyle}
+				grid[y][x] = treemapCell{str: " ", style: textStyle}
 			}
 		}
 
@@ -280,8 +337,8 @@ func drawTile(grid [][]treemapCell, maxW, maxH int, tile treemap.Tile, selected 
 			writeGridText(grid, x0+1, y0+1, innerW, format.TruncateEnd(tile.Item.Label, innerW), textStyle)
 			writeGridText(grid, x0+1, y0+2, innerW, format.TruncateEnd(sizeStr, innerW), textStyle)
 		} else {
-			combined := tile.Item.Label + " (" + sizeStr + ")"
-			if innerW < runewidth.StringWidth(sizeStr)+4 {
+			combined := format.SanitizeDisplay(tile.Item.Label) + " (" + sizeStr + ")"
+			if innerW < format.DisplayWidth(sizeStr)+4 {
 				combined = tile.Item.Label
 			}
 			writeGridText(grid, x0+1, y0+1, innerW, format.TruncateEnd(combined, innerW), textStyle)
@@ -289,14 +346,14 @@ func drawTile(grid [][]treemapCell, maxW, maxH int, tile treemap.Tile, selected 
 		return
 	}
 
-	fillChar := '▒'
+	fillStr := "▒"
 	if selected {
-		fillChar = '█'
+		fillStr = "█"
 	}
 	fillStyle := lipgloss.NewStyle().Foreground(color)
 	for y := y0; y <= y1; y++ {
 		for x := x0; x <= x1; x++ {
-			grid[y][x] = treemapCell{ch: fillChar, style: fillStyle}
+			grid[y][x] = treemapCell{str: fillStr, style: fillStyle}
 		}
 	}
 	if tile.W >= 4 && tile.H >= 1 {
@@ -306,19 +363,20 @@ func drawTile(grid [][]treemapCell, maxW, maxH int, tile treemap.Tile, selected 
 
 func writeGridText(grid [][]treemapCell, startX, y, maxW int, s string, style lipgloss.Style) {
 	col := 0
-	for _, r := range s {
-		rw := runewidth.RuneWidth(r)
-		if rw <= 0 {
+	gr := uniseg.NewGraphemes(format.SanitizeDisplay(s))
+	for gr.Next() {
+		gw := gr.Width()
+		if gw <= 0 {
 			continue
 		}
-		if col+rw > maxW {
+		if col+gw > maxW {
 			break
 		}
-		grid[y][startX+col] = treemapCell{ch: r, style: style}
-		if rw == 2 && startX+col+1 < len(grid[y]) {
-			grid[y][startX+col+1] = treemapCell{skip: true, style: style}
+		grid[y][startX+col] = treemapCell{str: gr.Str(), style: style}
+		for k := 1; k < gw && startX+col+k < len(grid[y]); k++ {
+			grid[y][startX+col+k] = treemapCell{skip: true, style: style}
 		}
-		col += rw
+		col += gw
 	}
 }
 

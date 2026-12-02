@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/format"
@@ -249,18 +250,19 @@ func (d *dupesModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd 
 		return app.startDupesScan()
 	}
 
-	listRows := maxInt(4, bodyHeight-5)
+	groupRows := maxInt(1, bodyHeight-4)
+	copyRows := maxInt(1, bodyHeight-5)
 	if d.groupCursor < d.groupScroll {
 		d.groupScroll = d.groupCursor
 	}
-	if d.groupCursor >= d.groupScroll+listRows {
-		d.groupScroll = d.groupCursor - listRows + 1
+	if d.groupCursor >= d.groupScroll+groupRows {
+		d.groupScroll = d.groupCursor - groupRows + 1
 	}
 	if d.copyCursor < d.copyScroll {
 		d.copyScroll = d.copyCursor
 	}
-	if d.copyCursor >= d.copyScroll+listRows {
-		d.copyScroll = d.copyCursor - listRows + 1
+	if d.copyCursor >= d.copyScroll+copyRows {
+		d.copyScroll = d.copyCursor - copyRows + 1
 	}
 	return nil
 }
@@ -359,8 +361,8 @@ func (d *dupesModel) renderGroupsPane(w, h int) string {
 		d.groupScroll = d.groupCursor - rows + 1
 	}
 
-	nameW := maxInt(10, w-24)
-	lines := []string{mutedStyle.Render(fmt.Sprintf("%-*s %4s %10s", nameW, "Sample", "Cpy", "Reclaim"))}
+	nameW := maxInt(8, w-16)
+	lines := []string{ansi.Truncate(mutedStyle.Render(fmt.Sprintf("%-*s %4s %10s", nameW, "Sample", "Cpy", "Reclaim")), w, "")}
 
 	end := d.groupScroll + rows
 	if end > len(d.result.Groups) {
@@ -369,15 +371,16 @@ func (d *dupesModel) renderGroupsPane(w, h int) string {
 	for i := d.groupScroll; i < end; i++ {
 		g := d.result.Groups[i]
 		sample := filepath.Base(g.Files[0].Path)
-		line := fmt.Sprintf("%s %4d %10s",
+		isSel := i == d.groupCursor
+		raw := fmt.Sprintf("%s %4d %10s",
 			padRightWidth(format.TruncateEnd(sample, nameW), nameW),
 			len(g.Files),
 			format.FormatBytes(g.ReclaimableBytes),
 		)
-		if i == d.groupCursor {
-			line = selectedRowStyle.Render(line)
+		if isSel {
+			raw = selectedRowStyle.Render(raw)
 		}
-		lines = append(lines, line)
+		lines = append(lines, RenderFullWidthRow(w, isSel, raw))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -399,11 +402,11 @@ func (d *dupesModel) renderCopiesPane(w, h int) string {
 		d.copyScroll = d.copyCursor - rows + 1
 	}
 
-	header := titleStyle.Render(fmt.Sprintf("Size: %s each | SHA-256: %s", format.FormatBytes(grp.FileSize), format.TruncateEnd(grp.Hash, 16)))
-	colHdr := mutedStyle.Render("    Path & Modified Time")
+	header := ansi.Truncate(titleStyle.Render(fmt.Sprintf("Size: %s each | SHA-256: %s", format.FormatBytes(grp.FileSize), format.TruncateEnd(grp.Hash, 16))), w, "…")
+	colHdr := ansi.Truncate(mutedStyle.Render("    Path & Modified Time"), w, "")
 	lines := []string{header, colHdr}
 
-	pathW := maxInt(16, w-18)
+	pathW := maxInt(10, w-15)
 	now := time.Now()
 	end := d.copyScroll + rows
 	if end > len(grp.Files) {
@@ -411,10 +414,8 @@ func (d *dupesModel) renderCopiesPane(w, h int) string {
 	}
 	for i := d.copyScroll; i < end; i++ {
 		f := grp.Files[i]
-		mark := "[ ]"
-		if d.marked[f.Path] {
-			mark = checkedMarkStyle.Render("[x]")
-		}
+		isActiveSel := i == d.copyCursor && d.focusCopies
+		mark := RenderCheckedMark(d.marked[f.Path], isActiveSel)
 		tag := "   "
 		if i == 0 {
 			tag = "old"
@@ -423,15 +424,16 @@ func (d *dupesModel) renderCopiesPane(w, h int) string {
 		}
 		age := format.FormatAge(f.ModTime, now)
 		p := padRightWidth(format.TruncateMiddle(f.Path, pathW), pathW)
-		line := fmt.Sprintf("%s %s %s %6s", mark, p, tag, age)
-		if i == d.copyCursor {
-			if d.focusCopies {
-				line = selectedRowStyle.Render(line)
-			} else {
-				line = normalTextStyle.Render(line)
+		var row string
+		if isActiveSel {
+			row = mark + selectedRowStyle.Render(fmt.Sprintf(" %s %s %6s", p, tag, age))
+		} else {
+			row = fmt.Sprintf("%s %s %s %6s", mark, p, tag, age)
+			if i == d.copyCursor {
+				row = normalTextStyle.Render(row)
 			}
 		}
-		lines = append(lines, line)
+		lines = append(lines, RenderFullWidthRow(w, isActiveSel, row))
 	}
 	return strings.Join(lines, "\n")
 }

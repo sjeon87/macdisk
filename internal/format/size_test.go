@@ -4,7 +4,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
+	"golang.org/x/text/unicode/norm"
 )
 
 func TestFormatBytes(t *testing.T) {
@@ -120,7 +121,7 @@ func TestFormatAge(t *testing.T) {
 func TestTruncateUnicodeWidth(t *testing.T) {
 	korean := "한글테스트파일이름매우긴경로.txt"
 	gotEnd := TruncateEnd(korean, 10)
-	if w := runewidth.StringWidth(gotEnd); w > 10 {
+	if w := uniseg.StringWidth(gotEnd); w > 10 {
 		t.Errorf("TruncateEnd width = %d > 10 (%q)", w, gotEnd)
 	}
 	if gotEnd == korean {
@@ -128,7 +129,7 @@ func TestTruncateUnicodeWidth(t *testing.T) {
 	}
 
 	gotMid := TruncateMiddle("/Users/jeon/문서/아주긴폴더이름/결과파일.zip", 16)
-	if w := runewidth.StringWidth(gotMid); w > 16 {
+	if w := uniseg.StringWidth(gotMid); w > 16 {
 		t.Errorf("TruncateMiddle width = %d > 16 (%q)", w, gotMid)
 	}
 
@@ -137,5 +138,34 @@ func TestTruncateUnicodeWidth(t *testing.T) {
 	}
 	if got := TruncateMiddle("abc", 0); got != "" {
 		t.Errorf("TruncateMiddle zero width = %q, want empty", got)
+	}
+}
+
+func TestSanitizeDisplayKoreanNFDAndControl(t *testing.T) {
+	nfc := "/Users/jeon/문서/한글파일이름테스트.pdf"
+	nfd := norm.NFD.String(nfc)
+	if nfd == nfc {
+		t.Fatalf("expected NFD string to differ from NFC")
+	}
+
+	sanitized := SanitizeDisplay(nfd)
+	if sanitized != nfc {
+		t.Fatalf("SanitizeDisplay(NFD) = %q, want NFC %q", sanitized, nfc)
+	}
+	if !norm.NFC.IsNormalString(TruncateEnd(nfd, 16)) {
+		t.Fatalf("TruncateEnd did not return NFC string")
+	}
+	if w := uniseg.StringWidth(TruncateEnd(nfd, 16)); w > 16 {
+		t.Fatalf("TruncateEnd(NFD) width = %d > 16", w)
+	}
+	if !norm.NFC.IsNormalString(TruncateMiddle(nfd, 20)) {
+		t.Fatalf("TruncateMiddle did not return NFC string")
+	}
+	if w := uniseg.StringWidth(TruncateMiddle(nfd, 20)); w > 20 {
+		t.Fatalf("TruncateMiddle(NFD) width = %d > 20", w)
+	}
+
+	if got := SanitizeDisplay("Icon\r\n\tName\x1b"); got != "Icon   Name " {
+		t.Fatalf("SanitizeDisplay control = %q, want %q", got, "Icon   Name ")
 	}
 }

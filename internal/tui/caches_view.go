@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeon/macdisk/internal/caches"
 	"github.com/jeon/macdisk/internal/format"
@@ -138,7 +139,12 @@ func (c *cachesModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd
 		return app.startCachesScan()
 	}
 
-	c.clampScroll(maxInt(1, bodyHeight-12))
+	detailH := 6
+	if bodyHeight < 18 {
+		detailH = 4
+	}
+	listBoxH := maxInt(5, bodyHeight-detailH-3)
+	c.clampScroll(maxInt(1, listBoxH-2))
 	return nil
 }
 
@@ -187,7 +193,7 @@ func (c *cachesModel) updateChildren(msg tea.KeyMsg, bodyHeight int, app *Model)
 		return app.startCachesScan()
 	}
 
-	listRows := maxInt(4, bodyHeight-6)
+	listRows := maxInt(1, bodyHeight-3)
 	if c.childCursor < c.childScroll {
 		c.childScroll = c.childCursor
 	}
@@ -318,54 +324,58 @@ func (c *cachesModel) view(width, height int, spin spinner.Model) string {
 	}
 	c.clampScroll(maxInt(1, listBoxH-2))
 
+	innerW := maxInt(10, width-2)
+	nameW := maxInt(12, innerW-32)
 	lines := make([]string, 0, listBoxH)
-	end := c.scroll + listBoxH
-	if end > len(c.targets) {
-		end = len(c.targets)
-	}
-
-	nameW := maxInt(18, width-42)
 	lastCat := ""
-	for i := c.scroll; i < end; i++ {
+	for i := c.scroll; i < len(c.targets); i++ {
 		t := c.targets[i]
 		if t.Category != lastCat && len(lines) < listBoxH-1 {
-			lines = append(lines, titleStyle.Render("  "+t.Category))
+			catLine := ansi.Truncate(titleStyle.Render("  "+t.Category), innerW, "…")
+			lines = append(lines, catLine)
 			lastCat = t.Category
 		}
 		if len(lines) >= listBoxH {
 			break
 		}
 
-		mark := "[ ]"
-		if c.selected[t.ID] {
-			mark = checkedMarkStyle.Render("[x]")
-		}
-		badge := RenderSafetyBadge(t.Safety)
+		isSel := i == c.cursor
+		mark := RenderCheckedMark(c.selected[t.ID], isSel)
 		name := padRightWidth(format.TruncateEnd(t.Name, nameW), nameW)
-		sizeText := mutedStyle.Render("missing")
-		if t.Exists {
-			sizeText = format.FormatBytes(t.SizeBytes)
-		}
-		countText := ""
+		countText := "    -"
 		if t.Exists && t.ItemCount > 0 {
 			countText = fmt.Sprintf("%5d", t.ItemCount)
+		}
+
+		var row string
+		if isSel {
+			badge := RenderSafetyBadgeSelected(t.Safety)
+			sizeText := "missing"
+			if t.Exists {
+				sizeText = format.FormatBytes(t.SizeBytes)
+			}
+			row = mark +
+				selectedRowStyle.Render(" ") +
+				badge +
+				selectedRowStyle.Render(fmt.Sprintf(" %s %s  %10s", name, countText, sizeText))
 		} else {
-			countText = "    -"
+			badge := RenderSafetyBadge(t.Safety)
+			sizeText := mutedStyle.Render("missing")
+			if t.Exists {
+				sizeText = format.FormatBytes(t.SizeBytes)
+			}
+			row = fmt.Sprintf("%s %s %s %s  %s", mark, badge, name, countText, padLeftWidth(sizeText, 10))
 		}
-		row := fmt.Sprintf("%s %s %s %s  %10s", mark, badge, name, countText, sizeText)
-		if i == c.cursor {
-			row = selectedRowStyle.Render(row)
-		}
-		lines = append(lines, row)
+		lines = append(lines, RenderFullWidthRow(innerW, isSel, row))
 	}
 
-	listBox := activePanelBorderStyle.Width(width - 2).Height(listBoxH).Render(strings.Join(lines, "\n"))
+	listBox := activePanelBorderStyle.Width(innerW).Height(listBoxH).Render(strings.Join(lines, "\n"))
 
 	var detailLines []string
 	if c.cursor >= 0 && c.cursor < len(c.targets) {
 		t := c.targets[c.cursor]
-		detailLines = append(detailLines, titleStyle.Render(t.Name)+"  "+mutedStyle.Render(t.Path))
-		detailLines = append(detailLines, t.Description)
+		detailLines = append(detailLines, ansi.Truncate(titleStyle.Render(t.Name)+"  "+mutedStyle.Render(format.SanitizeDisplay(t.Path)), innerW, "…"))
+		detailLines = append(detailLines, format.TruncateEnd(t.Description, innerW))
 		if len(t.Children) > 0 {
 			var topNames []string
 			lim := 3
@@ -373,12 +383,16 @@ func (c *cachesModel) view(width, height int, spin spinner.Model) string {
 				lim = len(t.Children)
 			}
 			for j := 0; j < lim; j++ {
-				topNames = append(topNames, fmt.Sprintf("%s (%s)", t.Children[j].Name, format.FormatBytes(t.Children[j].SizeBytes)))
+				topNames = append(topNames, fmt.Sprintf("%s (%s)", format.SanitizeDisplay(t.Children[j].Name), format.FormatBytes(t.Children[j].SizeBytes)))
 			}
-			detailLines = append(detailLines, mutedStyle.Render("Top entries (press Enter to inspect): "+strings.Join(topNames, ", ")))
+			detailLines = append(detailLines, mutedStyle.Render(format.TruncateEnd("Top entries (press Enter to inspect): "+strings.Join(topNames, ", "), innerW)))
 		}
 	}
-	detailBox := panelBorderStyle.Width(width - 2).Height(detailH - 2).Render(strings.Join(detailLines, "\n"))
+	maxDetailLines := maxInt(1, detailH-2)
+	if len(detailLines) > maxDetailLines {
+		detailLines = detailLines[:maxDetailLines]
+	}
+	detailBox := panelBorderStyle.Width(innerW).Height(maxDetailLines).Render(strings.Join(detailLines, "\n"))
 
 	return topLine + "\n" + listBox + "\n" + detailBox
 }
@@ -402,7 +416,8 @@ func (c *cachesModel) viewChildren(width, height int) string {
 		c.childScroll = c.childCursor - boxH + 1
 	}
 
-	nameW := maxInt(16, width-24)
+	innerW := maxInt(10, width-2)
+	nameW := maxInt(12, innerW-17)
 	lines := make([]string, 0, boxH)
 	end := c.childScroll + boxH
 	if end > len(target.Children) {
@@ -410,22 +425,24 @@ func (c *cachesModel) viewChildren(width, height int) string {
 	}
 	for i := c.childScroll; i < end; i++ {
 		ch := target.Children[i]
-		mark := "[ ]"
-		if c.childSelected[ch.Path] {
-			mark = checkedMarkStyle.Render("[x]")
-		}
+		isSel := i == c.childCursor
+		mark := RenderCheckedMark(c.childSelected[ch.Path], isSel)
 		kind := "F"
 		if ch.IsDir {
 			kind = "D"
 		}
-		line := fmt.Sprintf("%s %s %s %10s", mark, kind, padRightWidth(format.TruncateEnd(ch.Name, nameW), nameW), format.FormatBytes(ch.SizeBytes))
-		if i == c.childCursor {
-			line = selectedRowStyle.Render(line)
+		namePad := padRightWidth(format.TruncateEnd(ch.Name, nameW), nameW)
+		sizeStr := format.FormatBytes(ch.SizeBytes)
+		var row string
+		if isSel {
+			row = mark + selectedRowStyle.Render(fmt.Sprintf(" %s %s %10s", kind, namePad, sizeStr))
+		} else {
+			row = fmt.Sprintf("%s %s %s %10s", mark, kind, namePad, sizeStr)
 		}
-		lines = append(lines, line)
+		lines = append(lines, RenderFullWidthRow(innerW, isSel, row))
 	}
 	if len(lines) == 0 {
 		lines = append(lines, mutedStyle.Render("No child entries found."))
 	}
-	return top + "\n" + activePanelBorderStyle.Width(width-2).Height(boxH).Render(strings.Join(lines, "\n"))
+	return top + "\n" + activePanelBorderStyle.Width(innerW).Height(boxH).Render(strings.Join(lines, "\n"))
 }

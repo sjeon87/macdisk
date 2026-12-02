@@ -2,6 +2,7 @@ package tui
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,8 +10,15 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+	"github.com/muesli/termenv"
+	"golang.org/x/text/unicode/norm"
 
+	"github.com/jeon/macdisk/internal/apps"
+	"github.com/jeon/macdisk/internal/caches"
+	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/large"
 	"github.com/jeon/macdisk/internal/scanner"
 )
 
@@ -150,15 +158,24 @@ func TestTUITrashAndPermanentDeleteModals(t *testing.T) {
 		t.Fatalf("Trash modal missing title")
 	}
 
-	// Confirm Trash with 'y' and execute returned cmd.
+	// Confirm Trash with 'y' -> delete progress view is active before execution finishes.
 	next, cmd := m.Update(keyRune('y'))
 	m = next.(Model)
+	if !m.deleting {
+		t.Fatalf("expected m.deleting = true after confirming Trash")
+	}
+	if !strings.Contains(m.View(), "Moving items to Trash...") {
+		t.Fatalf("delete progress dialog missing Trash title")
+	}
 	if cmd == nil {
 		t.Fatalf("expected delete command after confirming Trash")
 	}
-	msg := cmd()
+	msg := runDeleteBatchCmd(t, cmd)
 	next, _ = m.Update(msg)
 	m = next.(Model)
+	if m.deleting {
+		t.Fatalf("expected m.deleting = false after deleteDoneMsg")
+	}
 
 	if len(backend.trashed) != 1 {
 		t.Fatalf("expected 1 trashed item, got %d", len(backend.trashed))
@@ -188,15 +205,194 @@ func TestTUITrashAndPermanentDeleteModals(t *testing.T) {
 	}
 	next, cmd = m.Update(keyType(tea.KeyEnter))
 	m = next.(Model)
-	if m.modal.Active || cmd == nil {
-		t.Fatalf("Permanent modal failed to confirm after DELETE")
+	if m.modal.Active || !m.deleting || cmd == nil {
+		t.Fatalf("Permanent modal failed to enter deleting state after DELETE")
 	}
-	msg = cmd()
+	if !strings.Contains(m.View(), "Deleting items permanently...") {
+		t.Fatalf("delete progress dialog missing Permanent delete title")
+	}
+	msg = runDeleteBatchCmd(t, cmd)
 	next, _ = m.Update(msg)
-	_ = next.(Model)
+	m = next.(Model)
+	if m.deleting {
+		t.Fatalf("expected m.deleting = false after permanent deleteDoneMsg")
+	}
 
 	if len(backend.permanent) != 1 {
 		t.Fatalf("expected 1 permanent delete, got %d", len(backend.permanent))
 	}
 	_ = time.Millisecond
+}
+
+func runDeleteBatchCmd(t *testing.T, cmd tea.Cmd) tea.Msg {
+	t.Helper()
+	msg := cmd()
+	if batch, ok := msg.(tea.BatchMsg); ok {
+		if len(batch) == 0 || batch[0] == nil {
+			t.Fatalf("empty batch command")
+		}
+		return batch[0]()
+	}
+	return msg
+}
+
+func assertViewFitsBounds(t *testing.T, label, view string, width, height int) {
+	t.Helper()
+	lines := strings.Split(view, "\n")
+	if len(lines) > height {
+		t.Fatalf("%s rendered %d lines > terminal height %d", label, len(lines), height)
+	}
+	for i, line := range lines {
+		if w := lipgloss.Width(line); w > width {
+			t.Fatalf("%s line %d width = %d > terminal width %d (%q)", label, i, w, width, line)
+		}
+	}
+}
+
+func TestTUILayoutFitsTerminalBounds(t *testing.T) {
+	m, _, work := buildTestModel(t)
+
+	// Build a 45-child tree including Korean NFD filenames and control characters.
+	now := time.Now()
+	children := make([]*scanner.Node, 0, 45)
+	for i := 0; i < 45; i++ {
+		name := fmt.Sprintf("item_%02d.bin", i)
+		if i%3 == 0 {
+			name = norm.NFD.String(fmt.Sprintf("한글테스트문서_매우긴파일이름_%02d.pdf", i))
+		} else if i == 5 {
+			name = "Icon\r"
+		}
+		children = append(children, &scanner.Node{
+			Name:           name,
+			Path:           filepath.Join(work, name),
+			Parent:         m.explorer.root,
+			AllocatedBytes: int64((50 - i) * 1024 * 1024),
+			ApparentBytes:  int64((50 - i) * 1024 * 1024),
+			FileCount:      1,
+			ModTime:        now.Add(-time.Duration(i) * 24 * time.Hour),
+		})
+	}
+	m.explorer.root.Children = children
+	m.explorer.root.FileCount = 45
+	m.explorer.root.AllocatedBytes = 50 * 1024 * 1024 * 45
+	m.sharedTree = m.explorer.root
+	m.explorer.rebuildVisible()
+	m.caches.setTargets(caches.DefaultCatalog("/Users/test"), nil)
+	m.large.rebuildFromTree(m.sharedTree)
+	m.dupes.setResult(&dupes.Result{
+		Groups: []dupes.Group{{
+			Hash:             strings.Repeat("ab", 32),
+			FileSize:         4096,
+			ReclaimableBytes: 4096,
+			Files: []dupes.FileCopy{
+				{Path: filepath.Join(work, norm.NFD.String("중복파일_가나다라.zip")), ModTime: now},
+				{Path: filepath.Join(work, "copy2.zip"), ModTime: now},
+			},
+		}},
+		TotalReclaimable: 4096,
+	}, nil)
+	m.apps.setResult(&apps.ScanResult{
+		Apps: []apps.AppInfo{{
+			Name:       "Sample App",
+			BundleID:   "com.example.Sample",
+			BundlePath: "/Applications/Sample.app",
+			BundleSize: 1024 * 1024,
+			TotalSize:  2048 * 1024,
+			Artifacts: []apps.Artifact{
+				{Path: "/Users/test/Library/Caches/com.example.Sample", Kind: "Caches", SizeBytes: 1024 * 1024},
+			},
+		}},
+	}, nil)
+
+	sizes := []struct{ w, h int }{
+		{80, 24},
+		{100, 28},
+		{140, 40},
+	}
+	for _, sz := range sizes {
+		next, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		m = next.(Model)
+		for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps} {
+			m.activeTab = tab
+			assertViewFitsBounds(t, fmt.Sprintf("%s_%dx%d", tab.String(), sz.w, sz.h), m.View(), sz.w, sz.h)
+		}
+	}
+}
+
+func TestTUILargeScrollWithKoreanNFD(t *testing.T) {
+	m, _, work := buildTestModel(t)
+	now := time.Now()
+
+	entries := make([]large.FileEntry, 25)
+	for i := range entries {
+		nfdName := norm.NFD.String(fmt.Sprintf("한글보고서_최종수정본_아주긴이름_%02d.pptx", i))
+		entries[i] = large.FileEntry{
+			Path:           filepath.Join(work, norm.NFD.String("문서보관함"), nfdName),
+			Name:           nfdName,
+			AllocatedBytes: int64((100 - i) * 1024 * 1024),
+			ApparentBytes:  int64((100 - i) * 1024 * 1024),
+			ModTime:        now.Add(-time.Duration(i*10) * 24 * time.Hour),
+		}
+	}
+	m.large.entries = entries
+	m.large.loaded = true
+	m.activeTab = TabLarge
+
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
+	m = next.(Model)
+
+	for step := 0; step < 15; step++ {
+		next, _ = m.Update(keyRune('j'))
+		m = next.(Model)
+		v := m.View()
+		assertViewFitsBounds(t, fmt.Sprintf("large_down_%d", step), v, 100, 28)
+		if !norm.NFC.IsNormalString(v) {
+			t.Fatalf("large_down_%d emitted uncomposed NFD characters", step)
+		}
+	}
+	for step := 0; step < 15; step++ {
+		next, _ = m.Update(keyRune('k'))
+		m = next.(Model)
+		v := m.View()
+		assertViewFitsBounds(t, fmt.Sprintf("large_up_%d", step), v, 100, 28)
+	}
+}
+
+func TestTUICachesFullRowHighlight(t *testing.T) {
+	prev := lipgloss.ColorProfile()
+	lipgloss.SetColorProfile(termenv.TrueColor)
+	defer lipgloss.SetColorProfile(prev)
+
+	m, _, _ := buildTestModel(t)
+	targets := caches.DefaultCatalog("/Users/test")
+	targets[0].Exists = true
+	targets[0].SizeBytes = 64 * 1024 * 1024
+	targets[0].ItemCount = 12
+	m.caches.setTargets(targets, nil)
+	m.activeTab = TabCaches
+
+	next, _ := m.Update(tea.WindowSizeMsg{Width: 100, Height: 28})
+	m = next.(Model)
+
+	view := m.View()
+	assertViewFitsBounds(t, "caches_highlight", view, 100, 28)
+
+	var foundSelected bool
+	for _, line := range strings.Split(view, "\n") {
+		if strings.Contains(line, targets[0].Name) {
+			foundSelected = true
+			// Expect full-row background escape sequences at start, middle, and trailing pad.
+			if strings.Count(line, "\x1b[") < 4 {
+				t.Fatalf("expected full-row ANSI background styling across segments, got %q", line)
+			}
+			// Inner width is 100 - 2 = 98, plus 2 border chars = 100.
+			if w := lipgloss.Width(line); w != 100 {
+				t.Fatalf("highlighted row total width = %d, want 100", w)
+			}
+			break
+		}
+	}
+	if !foundSelected {
+		t.Fatalf("selected cache target %q not rendered", targets[0].Name)
+	}
 }

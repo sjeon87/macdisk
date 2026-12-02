@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/caches"
@@ -120,20 +121,48 @@ func (d *dupesProgressTracker) Get() dupes.Progress {
 	return d.p
 }
 
+type deleteProgress struct {
+	Mode        fsutil.DeleteMode
+	Total       int
+	Completed   int
+	Failed      int
+	FreedBytes  int64
+	CurrentPath string
+}
+
+type deleteProgressTracker struct {
+	mu sync.Mutex
+	p  deleteProgress
+}
+
+func (d *deleteProgressTracker) Set(p deleteProgress) {
+	d.mu.Lock()
+	d.p = p
+	d.mu.Unlock()
+}
+
+func (d *deleteProgressTracker) Get() deleteProgress {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.p
+}
+
 // Model is the root Bubble Tea model for macdisk.
 type Model struct {
-	cfg        Config
-	activeTab  Tab
-	width      int
-	height     int
-	showHelp   bool
-	modal      ConfirmModal
-	volume     fsutil.VolumeStats
-	hasVolume  bool
-	spinner    spinner.Model
-	toast      string
-	toastIsErr bool
-	toastUntil time.Time
+	cfg         Config
+	activeTab   Tab
+	width       int
+	height      int
+	showHelp    bool
+	modal       ConfirmModal
+	deleting    bool
+	deleteState deleteProgress
+	volume      fsutil.VolumeStats
+	hasVolume   bool
+	spinner     spinner.Model
+	toast       string
+	toastIsErr  bool
+	toastUntil  time.Time
 
 	sharedTree *scanner.Node
 	explorer   explorerModel
@@ -142,10 +171,11 @@ type Model struct {
 	dupes      dupesModel
 	apps       appsModel
 
-	scanTracker  *scanProgressTracker
-	dupesTracker *dupesProgressTracker
-	cancels      map[string]context.CancelFunc
-	gens         map[string]int
+	scanTracker   *scanProgressTracker
+	dupesTracker  *dupesProgressTracker
+	deleteTracker *deleteProgressTracker
+	cancels       map[string]context.CancelFunc
+	gens          map[string]int
 }
 
 // NewModel creates a root Model from cfg.
@@ -185,10 +215,11 @@ func NewModel(cfg Config) Model {
 		large:        newLargeModel(cfg.UseApparent),
 		dupes:        newDupesModel(),
 		apps:         newAppsModel(),
-		scanTracker:  &scanProgressTracker{},
-		dupesTracker: &dupesProgressTracker{},
-		cancels:      make(map[string]context.CancelFunc),
-		gens:         make(map[string]int),
+		scanTracker:   &scanProgressTracker{},
+		dupesTracker:  &dupesProgressTracker{},
+		deleteTracker: &deleteProgressTracker{},
+		cancels:       make(map[string]context.CancelFunc),
+		gens:          make(map[string]int),
 	}
 }
 
@@ -234,7 +265,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if m.dupes.scanning {
 			m.dupes.progress = m.dupesTracker.Get()
 		}
-		if m.anyScanning() {
+		if m.deleting {
+			m.deleteState = m.deleteTracker.Get()
+		}
+		if m.anyScanning() || m.deleting {
 			return m, scanProgressTickCmd()
 		}
 		return m, nil
@@ -304,6 +338,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 
 	case deleteDoneMsg:
+		m.deleting = false
 		return m, m.handleDeleteDone(msg)
 
 	case revealDoneMsg:
@@ -320,6 +355,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Quit
 		}
 
+		if m.deleting {
+			return m, nil
+		}
+
 		if m.modal.Active {
 			confirmed, canceled, cmd := m.modal.Update(msg)
 			if confirmed {
@@ -327,7 +366,17 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				tag := m.modal.ActionTag
 				items := append([]DeleteTarget(nil), m.modal.Items...)
 				m.modal.Close()
-				return m, m.executeDeleteCmd(tag, mode, items)
+				m.deleting = true
+				initState := deleteProgress{
+					Mode:  mode,
+					Total: len(items),
+				}
+				if len(items) > 0 {
+					initState.CurrentPath = items[0].Path
+				}
+				m.deleteState = initState
+				m.deleteTracker.Set(initState)
+				return m, tea.Batch(m.executeDeleteCmd(tag, mode, items), scanProgressTickCmd())
 			}
 			if canceled {
 				m.setToast("Action canceled.", false)
@@ -400,6 +449,9 @@ func (m Model) View() string {
 		h = 30
 	}
 
+	if m.deleting {
+		return m.renderDeleteProgress(w, h)
+	}
 	if m.modal.Active {
 		return m.modal.View(w, h)
 	}
@@ -428,7 +480,49 @@ func (m Model) View() string {
 		body = m.apps.view(w, bodyH, m.spinner)
 	}
 
-	return header + "\n" + body + "\n" + footer
+	out := header + "\n" + body + "\n" + footer
+	if lines := strings.Split(out, "\n"); len(lines) > h {
+		out = strings.Join(lines[:h], "\n")
+	}
+	return out
+}
+
+func (m Model) renderDeleteProgress(width, height int) string {
+	title := "Moving items to Trash..."
+	if m.deleteState.Mode == fsutil.ModePermanent {
+		title = "Deleting items permanently..."
+	}
+
+	total := m.deleteState.Total
+	if total < 1 {
+		total = 1
+	}
+	ratio := float64(m.deleteState.Completed) / float64(total)
+
+	boxW := 66
+	if width > 0 && width-6 < boxW {
+		boxW = width - 6
+	}
+	if boxW < 32 {
+		boxW = 32
+	}
+
+	barW := maxInt(10, boxW-26)
+	curPath := format.TruncateMiddle(m.deleteState.CurrentPath, maxInt(16, boxW-12))
+
+	lines := []string{
+		titleStyle.Render(m.spinner.View() + " " + title),
+		"",
+		fmt.Sprintf("%s  %d / %d (%s freed)", RenderBar(ratio, barW), m.deleteState.Completed, m.deleteState.Total, format.FormatBytes(m.deleteState.FreedBytes)),
+		mutedStyle.Render("Path: ") + curPath,
+	}
+	if m.deleteState.Failed > 0 {
+		lines = append(lines, toastErrorStyle.Render(fmt.Sprintf("Failed: %d", m.deleteState.Failed)))
+	}
+	lines = append(lines, "", mutedStyle.Render("Press Ctrl+C to cancel and quit."))
+
+	box := activePanelBorderStyle.Width(boxW).Padding(1, 2).Render(strings.Join(lines, "\n"))
+	return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, box)
 }
 
 func (m *Model) bodyHeight() int {
@@ -449,7 +543,7 @@ func (m *Model) renderHeader(width int) string {
 		ratio := float64(m.volume.UsedBytes) / float64(m.volume.TotalBytes)
 		volText = fmt.Sprintf(
 			"Volume %s: %s %s / %s (%s free)",
-			m.volume.MountPath,
+			format.SanitizeDisplay(m.volume.MountPath),
 			RenderBar(ratio, 12),
 			format.FormatBytes(int64(m.volume.UsedBytes)),
 			format.FormatBytes(int64(m.volume.TotalBytes)),
@@ -468,7 +562,7 @@ func (m *Model) renderHeader(width int) string {
 			tabs = append(tabs, inactiveTabStyle.Render(label))
 		}
 	}
-	tabLine := strings.Join(tabs, " ")
+	tabLine := ansi.Truncate(strings.Join(tabs, " "), width, "…")
 	return top + "\n" + tabLine
 }
 
@@ -487,16 +581,18 @@ func (m *Model) renderFooter(width int) string {
 		hints = "v: apps/orphans | Enter/l: artifacts | Space: toggle | c: data only | d: Trash | D: Permanent | r: rescan | ?: help"
 	}
 
+	statusLine := mutedStyle.Render("Press ? for shortcuts, q to quit.")
 	if m.toast != "" && time.Now().Before(m.toastUntil) {
 		style := toastSuccessStyle
 		if m.toastIsErr {
 			style = toastErrorStyle
 		}
-		toastMsg := style.Render(format.TruncateEnd(m.toast, width))
-		return toastMsg + "\n" + footerBarStyle.Render(format.TruncateEnd(hints, width))
+		statusLine = style.Render(ansi.Truncate(format.SanitizeDisplay(m.toast), width, "…"))
+	} else {
+		statusLine = ansi.Truncate(statusLine, width, "…")
 	}
 
-	return footerBarStyle.Render(format.TruncateEnd(hints, width))
+	return statusLine + "\n" + footerBarStyle.Render(ansi.Truncate(hints, width, "…"))
 }
 
 func (m *Model) setToast(msg string, isErr bool) {
@@ -656,21 +752,40 @@ func (m *Model) startAppsScan() tea.Cmd {
 
 func (m *Model) executeDeleteCmd(tag string, mode fsutil.DeleteMode, items []DeleteTarget) tea.Cmd {
 	deleter := m.cfg.Deleter
+	tracker := m.deleteTracker
+	ctx, _ := m.nextContext("delete")
+
 	return func() tea.Msg {
 		var succeeded []DeleteTarget
 		var failed int
 		var freed int64
 		var lastErr string
 
-		for _, it := range items {
-			rec, err := deleter.Delete(context.Background(), it.Path, mode, false)
+		for i, it := range items {
+			tracker.Set(deleteProgress{
+				Mode:        mode,
+				Total:       len(items),
+				Completed:   i,
+				Failed:      failed,
+				FreedBytes:  freed,
+				CurrentPath: it.Path,
+			})
+			rec, err := deleter.Delete(ctx, it.Path, mode, false)
 			if err != nil {
 				failed++
 				lastErr = err.Error()
-				continue
+			} else {
+				freed += rec.Bytes
+				succeeded = append(succeeded, it)
 			}
-			freed += rec.Bytes
-			succeeded = append(succeeded, it)
+			tracker.Set(deleteProgress{
+				Mode:        mode,
+				Total:       len(items),
+				Completed:   i + 1,
+				Failed:      failed,
+				FreedBytes:  freed,
+				CurrentPath: it.Path,
+			})
 		}
 
 		return deleteDoneMsg{
@@ -766,13 +881,24 @@ func scanProgressTickCmd() tea.Cmd {
 }
 
 func joinLeftRight(left, right string, width int) string {
+	if width <= 0 {
+		return ""
+	}
 	lw := lipgloss.Width(left)
 	rw := lipgloss.Width(right)
-	gap := width - lw - rw
-	if gap < 1 {
-		gap = 1
+	if lw+1+rw <= width {
+		gap := width - lw - rw
+		return left + strings.Repeat(" ", gap) + right
 	}
-	return left + strings.Repeat(" ", gap) + right
+	if width-lw-1 >= 4 {
+		clampedRight := ansi.Truncate(right, width-lw-1, "…")
+		gap := width - lw - lipgloss.Width(clampedRight)
+		if gap < 1 {
+			gap = 1
+		}
+		return ansi.Truncate(left+strings.Repeat(" ", gap)+clampedRight, width, "")
+	}
+	return ansi.Truncate(left, width, "…")
 }
 
 func padRightWidth(s string, width int) string {
@@ -781,6 +907,14 @@ func padRightWidth(s string, width int) string {
 		return s
 	}
 	return s + strings.Repeat(" ", width-w)
+}
+
+func padLeftWidth(s string, width int) string {
+	w := lipgloss.Width(s)
+	if w >= width {
+		return s
+	}
+	return strings.Repeat(" ", width-w) + s
 }
 
 func maxInt(a, b int) int {

@@ -6,8 +6,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
-	"github.com/mattn/go-runewidth"
+	"github.com/rivo/uniseg"
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -178,20 +180,41 @@ func FormatAge(modTime, now time.Time) string {
 	return fmt.Sprintf("%dy", years)
 }
 
+// SanitizeDisplay normalizes text to Unicode NFC and replaces control runes with spaces.
+func SanitizeDisplay(s string) string {
+	nfc := norm.NFC.String(s)
+	var b strings.Builder
+	b.Grow(len(nfc))
+	for _, r := range nfc {
+		if r == '\r' || r == '\n' || r == '\t' || unicode.IsControl(r) {
+			b.WriteByte(' ')
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// DisplayWidth returns the terminal column width of sanitized text.
+func DisplayWidth(s string) int {
+	return uniseg.StringWidth(SanitizeDisplay(s))
+}
+
 // TruncateEnd cuts s from the right so its display width is at most maxWidth.
 func TruncateEnd(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
-	if runewidth.StringWidth(s) <= maxWidth {
-		return s
+	clean := SanitizeDisplay(s)
+	if uniseg.StringWidth(clean) <= maxWidth {
+		return clean
 	}
 	const ellipsis = "…"
-	ew := runewidth.StringWidth(ellipsis)
+	ew := uniseg.StringWidth(ellipsis)
 	if maxWidth <= ew {
 		return takePrefixWidth(ellipsis, maxWidth)
 	}
-	return takePrefixWidth(s, maxWidth-ew) + ellipsis
+	return takePrefixWidth(clean, maxWidth-ew) + ellipsis
 }
 
 // TruncateMiddle cuts the middle of s so its display width is at most maxWidth.
@@ -199,11 +222,12 @@ func TruncateMiddle(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
-	if runewidth.StringWidth(s) <= maxWidth {
-		return s
+	clean := SanitizeDisplay(s)
+	if uniseg.StringWidth(clean) <= maxWidth {
+		return clean
 	}
 	const ellipsis = "…"
-	ew := runewidth.StringWidth(ellipsis)
+	ew := uniseg.StringWidth(ellipsis)
 	if maxWidth <= ew {
 		return takePrefixWidth(ellipsis, maxWidth)
 	}
@@ -216,8 +240,8 @@ func TruncateMiddle(s string, maxWidth int) string {
 		rightBudget--
 	}
 
-	left := takePrefixWidth(s, leftBudget)
-	right := takeSuffixWidth(s, rightBudget)
+	left := takePrefixWidth(clean, leftBudget)
+	right := takeSuffixWidth(clean, rightBudget)
 	return left + ellipsis + right
 }
 
@@ -227,13 +251,14 @@ func takePrefixWidth(s string, maxWidth int) string {
 	}
 	var b strings.Builder
 	w := 0
-	for _, r := range s {
-		rw := runewidth.RuneWidth(r)
-		if w+rw > maxWidth {
+	gr := uniseg.NewGraphemes(s)
+	for gr.Next() {
+		gw := gr.Width()
+		if w+gw > maxWidth {
 			break
 		}
-		b.WriteRune(r)
-		w += rw
+		b.WriteString(gr.Str())
+		w += gw
 	}
 	return b.String()
 }
@@ -242,16 +267,29 @@ func takeSuffixWidth(s string, maxWidth int) string {
 	if maxWidth <= 0 {
 		return ""
 	}
-	runes := []rune(s)
+	type graphemeItem struct {
+		str   string
+		width int
+	}
+	var clusters []graphemeItem
+	gr := uniseg.NewGraphemes(s)
+	for gr.Next() {
+		clusters = append(clusters, graphemeItem{str: gr.Str(), width: gr.Width()})
+	}
+
 	w := 0
-	start := len(runes)
-	for i := len(runes) - 1; i >= 0; i-- {
-		rw := runewidth.RuneWidth(runes[i])
-		if w+rw > maxWidth {
+	start := len(clusters)
+	for i := len(clusters) - 1; i >= 0; i-- {
+		gw := clusters[i].width
+		if w+gw > maxWidth {
 			break
 		}
-		w += rw
+		w += gw
 		start = i
 	}
-	return string(runes[start:])
+	var b strings.Builder
+	for i := start; i < len(clusters); i++ {
+		b.WriteString(clusters[i].str)
+	}
+	return b.String()
 }

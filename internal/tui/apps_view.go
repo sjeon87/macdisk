@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/format"
@@ -322,7 +323,8 @@ func (a *appsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
 		return app.startAppsScan()
 	}
 
-	listRows := maxInt(4, bodyHeight-5)
+	listRows := maxInt(1, bodyHeight-4)
+	artRows := maxInt(1, bodyHeight-5)
 	if a.listCursor < a.listScroll {
 		a.listScroll = a.listCursor
 	}
@@ -332,8 +334,8 @@ func (a *appsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
 	if a.artifactCursor < a.artifactScroll {
 		a.artifactScroll = a.artifactCursor
 	}
-	if a.artifactCursor >= a.artifactScroll+listRows {
-		a.artifactScroll = a.artifactCursor - listRows + 1
+	if a.artifactCursor >= a.artifactScroll+artRows {
+		a.artifactScroll = a.artifactCursor - artRows + 1
 	}
 	return nil
 }
@@ -430,8 +432,8 @@ func (a *appsModel) renderListPane(w, h int) string {
 		a.listScroll = a.listCursor - rows + 1
 	}
 
-	nameW := maxInt(10, w-20)
-	lines := []string{mutedStyle.Render(fmt.Sprintf("    %-*s %4s %10s", nameW, "Name", "Arts", "Total"))}
+	nameW := maxInt(8, w-20)
+	lines := []string{ansi.Truncate(mutedStyle.Render(fmt.Sprintf("    %-*s %4s %10s", nameW, "Name", "Arts", "Total")), w, "")}
 
 	end := a.listScroll + rows
 	if end > a.listLen() {
@@ -446,10 +448,9 @@ func (a *appsModel) renderListPane(w, h int) string {
 				break
 			}
 		}
-		mark := "[ ]"
-		if checkedAny {
-			mark = checkedMarkStyle.Render("[x]")
-		}
+
+		isSel := i == a.listCursor
+		mark := RenderCheckedMark(checkedAny, isSel)
 
 		var name string
 		var count int
@@ -466,16 +467,15 @@ func (a *appsModel) renderListPane(w, h int) string {
 			total = ap.TotalSize
 		}
 
-		line := fmt.Sprintf("%s %s %4d %10s",
-			mark,
-			padRightWidth(format.TruncateEnd(name, nameW), nameW),
-			count,
-			format.FormatBytes(total),
-		)
-		if i == a.listCursor {
-			line = selectedRowStyle.Render(line)
+		namePad := padRightWidth(format.TruncateEnd(name, nameW), nameW)
+		totalStr := format.FormatBytes(total)
+		var row string
+		if isSel {
+			row = mark + selectedRowStyle.Render(fmt.Sprintf(" %s %4d %10s", namePad, count, totalStr))
+		} else {
+			row = fmt.Sprintf("%s %s %4d %10s", mark, namePad, count, totalStr)
 		}
-		lines = append(lines, line)
+		lines = append(lines, RenderFullWidthRow(w, isSel, row))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -500,43 +500,45 @@ func (a *appsModel) renderArtifactsPane(w, h int) string {
 	var heading string
 	if a.subMode == modeOrphanLeftovers {
 		o := a.result.Orphans[a.listCursor]
-		heading = titleStyle.Render(o.Identifier)
+		heading = titleStyle.Render(format.SanitizeDisplay(o.Identifier))
 	} else {
 		ap := a.result.Apps[a.listCursor]
-		heading = titleStyle.Render(ap.Name) + " " + mutedStyle.Render(ap.BundleID)
+		heading = titleStyle.Render(format.SanitizeDisplay(ap.Name)) + " " + mutedStyle.Render(format.SanitizeDisplay(ap.BundleID))
 	}
+	heading = ansi.Truncate(heading, w, "…")
 
 	lines := []string{
 		heading,
-		mutedStyle.Render("    Kind & Path"),
+		ansi.Truncate(mutedStyle.Render("    Kind & Path"), w, ""),
 	}
 
-	kindW := 20
-	pathW := maxInt(12, w-kindW-18)
+	kindW := 18
+	if w < 46 {
+		kindW = 14
+	}
+	pathW := maxInt(8, w-kindW-16)
 	end := a.artifactScroll + rows
 	if end > len(items) {
 		end = len(items)
 	}
 	for i := a.artifactScroll; i < end; i++ {
 		it := items[i]
-		mark := "[ ]"
-		if a.checked[it.Path] {
-			mark = checkedMarkStyle.Render("[x]")
-		}
-		line := fmt.Sprintf("%s %s %s %10s",
-			mark,
-			padRightWidth(format.TruncateEnd(it.Kind, kindW), kindW),
-			padRightWidth(format.TruncateMiddle(it.Path, pathW), pathW),
-			format.FormatBytes(it.SizeBytes),
-		)
-		if i == a.artifactCursor {
-			if a.focusArtifacts {
-				line = selectedRowStyle.Render(line)
-			} else {
-				line = normalTextStyle.Render(line)
+		isActiveSel := i == a.artifactCursor && a.focusArtifacts
+		mark := RenderCheckedMark(a.checked[it.Path], isActiveSel)
+		kindPad := padRightWidth(format.TruncateEnd(it.Kind, kindW), kindW)
+		pathPad := padRightWidth(format.TruncateMiddle(it.Path, pathW), pathW)
+		sizeStr := format.FormatBytes(it.SizeBytes)
+
+		var row string
+		if isActiveSel {
+			row = mark + selectedRowStyle.Render(fmt.Sprintf(" %s %s %10s", kindPad, pathPad, sizeStr))
+		} else {
+			row = fmt.Sprintf("%s %s %s %10s", mark, kindPad, pathPad, sizeStr)
+			if i == a.artifactCursor {
+				row = normalTextStyle.Render(row)
 			}
 		}
-		lines = append(lines, line)
+		lines = append(lines, RenderFullWidthRow(w, isActiveSel, row))
 	}
 	return strings.Join(lines, "\n")
 }

@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/bubbles/spinner"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/fsutil"
@@ -205,7 +206,7 @@ func (l *largeModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd 
 		return app.startLargeScan()
 	}
 
-	l.clampScroll(maxInt(4, bodyHeight-5))
+	l.clampScroll(maxInt(1, bodyHeight-4))
 	return nil
 }
 
@@ -265,11 +266,12 @@ func (l *largeModel) view(width, height int, spin spinner.Model) string {
 		return topLine + "\n" + box
 	}
 
+	innerW := maxInt(10, width-2)
 	sizeW := 10
 	ageW := 7
-	pathW := maxInt(20, width-sizeW-ageW-12)
+	pathW := maxInt(8, innerW-sizeW-ageW-6)
 
-	hdr := mutedStyle.Render(fmt.Sprintf("    %-*s %*s %*s", pathW, "Path", ageW, "Age", sizeW, "Size"))
+	hdr := ansi.Truncate(mutedStyle.Render(fmt.Sprintf("    %-*s %*s %*s", pathW, "Path", ageW, "Age", sizeW, "Size")), innerW, "")
 	lines := []string{hdr}
 
 	now := time.Now()
@@ -279,20 +281,21 @@ func (l *largeModel) view(width, height int, spin spinner.Model) string {
 	}
 	for i := l.scroll; i < end; i++ {
 		e := l.entries[i]
-		mark := "[ ]"
-		if l.selected[e.Path] {
-			mark = checkedMarkStyle.Render("[x]")
-		}
+		isSel := i == l.cursor
+		mark := RenderCheckedMark(l.selected[e.Path], isSel)
 		p := padRightWidth(format.TruncateMiddle(e.Path, pathW), pathW)
 		ageStr := format.FormatAge(e.ModTime, now)
 		szStr := format.FormatBytes(e.Size(l.useApparent))
-		line := fmt.Sprintf("%s %s %*s %*s", mark, p, ageW, ageStr, sizeW, szStr)
-		if i == l.cursor {
-			line = selectedRowStyle.Render(line)
+
+		var row string
+		if isSel {
+			row = mark + selectedRowStyle.Render(fmt.Sprintf(" %s %*s %*s", p, ageW, ageStr, sizeW, szStr))
+		} else {
+			row = fmt.Sprintf("%s %s %*s %*s", mark, p, ageW, ageStr, sizeW, szStr)
 		}
-		lines = append(lines, line)
+		lines = append(lines, RenderFullWidthRow(innerW, isSel, row))
 	}
 
-	box := activePanelBorderStyle.Width(width - 2).Height(boxH).Render(strings.Join(lines, "\n"))
+	box := activePanelBorderStyle.Width(innerW).Height(boxH).Render(strings.Join(lines, "\n"))
 	return topLine + "\n" + box
 }

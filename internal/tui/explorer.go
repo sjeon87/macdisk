@@ -9,6 +9,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/fsutil"
@@ -257,7 +258,7 @@ func (e *explorerModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.C
 		return app.startExplorerScan()
 	}
 
-	e.clampScroll(maxInt(4, bodyHeight-5))
+	e.clampScroll(maxInt(1, bodyHeight-4))
 	return nil
 }
 
@@ -301,7 +302,6 @@ func (e *explorerModel) view(width, height int, spin spinner.Model) string {
 	if e.useApparent {
 		sizeModeLabel = "Apparent"
 	}
-	headerLeft := titleStyle.Render("Path: ") + format.TruncateMiddle(e.current.Path, maxInt(16, width-56))
 	headerRight := mutedStyle.Render(fmt.Sprintf(
 		"Total: %s | Items: %d | Sort: %s | Size: %s | View: %s",
 		format.FormatBytes(e.current.Size(e.useApparent)),
@@ -310,6 +310,8 @@ func (e *explorerModel) view(width, height int, spin spinner.Model) string {
 		sizeModeLabel,
 		e.layoutMode.String(),
 	))
+	pathBudget := maxInt(8, width-lipgloss.Width(headerRight)-lipgloss.Width("Path: ")-2)
+	headerLeft := titleStyle.Render("Path: ") + format.TruncateMiddle(e.current.Path, pathBudget)
 	topLine := joinLeftRight(headerLeft, headerRight, width)
 
 	filterLine := ""
@@ -387,7 +389,7 @@ func (e *explorerModel) renderListPane(w, h int) string {
 	showCount := w >= 62
 	showBar := w >= 42
 
-	fixed := 6 + sizeWidth // "[x] D " + size
+	fixed := 7 + sizeWidth // "[x] D " (6) + " " before size (1)
 	if showBar {
 		fixed += barWidth + 2
 	}
@@ -399,13 +401,14 @@ func (e *explorerModel) renderListPane(w, h int) string {
 		nameWidth = 8
 	}
 
-	hdr := mutedStyle.Render(fmt.Sprintf("    %-*s %*s", nameWidth, "Name", sizeWidth, "Size"))
+	hdr := mutedStyle.Render(fmt.Sprintf("      %-*s %*s", nameWidth, "Name", sizeWidth, "Size"))
 	if showBar {
 		hdr += mutedStyle.Render(fmt.Sprintf("  %-*s", barWidth, "Share"))
 	}
 	if showCount {
 		hdr += mutedStyle.Render(fmt.Sprintf(" %*s", countWidth, "Files"))
 	}
+	hdr = ansi.Truncate(hdr, w, "")
 
 	lines := []string{hdr}
 	end := e.scroll + listRows
@@ -415,10 +418,8 @@ func (e *explorerModel) renderListPane(w, h int) string {
 
 	for i := e.scroll; i < end; i++ {
 		node := e.visible[i]
-		mark := "[ ]"
-		if e.selected[node.Path] {
-			mark = checkedMarkStyle.Render("[x]")
-		}
+		isSel := i == e.cursor
+		mark := RenderCheckedMark(e.selected[node.Path], isSel)
 		kind := "F"
 		if node.IsDir {
 			kind = "D"
@@ -429,23 +430,36 @@ func (e *explorerModel) renderListPane(w, h int) string {
 		sz := node.Size(e.useApparent)
 		sizeStr := format.FormatBytes(sz)
 
-		line := fmt.Sprintf("%s %s %s %*s", mark, kind, namePad, sizeWidth, sizeStr)
-		if showBar {
-			ratio := float64(sz) / float64(parentTotal)
-			line += "  " + RenderBar(ratio, barWidth)
-		}
-		if showCount {
-			cnt := "-"
-			if node.IsDir {
-				cnt = fmt.Sprintf("%d", node.FileCount)
+		var row string
+		if isSel {
+			core := fmt.Sprintf(" %s %s %*s", kind, namePad, sizeWidth, sizeStr)
+			row = mark + selectedRowStyle.Render(core)
+			if showBar {
+				ratio := float64(sz) / float64(parentTotal)
+				row += selectedRowStyle.Render("  ") + RenderBarWithSelection(ratio, barWidth, true)
 			}
-			line += fmt.Sprintf(" %*s", countWidth, cnt)
+			if showCount {
+				cnt := "-"
+				if node.IsDir {
+					cnt = fmt.Sprintf("%d", node.FileCount)
+				}
+				row += selectedRowStyle.Render(fmt.Sprintf(" %*s", countWidth, cnt))
+			}
+		} else {
+			row = fmt.Sprintf("%s %s %s %*s", mark, kind, namePad, sizeWidth, sizeStr)
+			if showBar {
+				ratio := float64(sz) / float64(parentTotal)
+				row += "  " + RenderBar(ratio, barWidth)
+			}
+			if showCount {
+				cnt := "-"
+				if node.IsDir {
+					cnt = fmt.Sprintf("%d", node.FileCount)
+				}
+				row += fmt.Sprintf(" %*s", countWidth, cnt)
+			}
 		}
-
-		if i == e.cursor {
-			line = selectedRowStyle.Render(line)
-		}
-		lines = append(lines, line)
+		lines = append(lines, RenderFullWidthRow(w, isSel, row))
 	}
 
 	return strings.Join(lines, "\n")
@@ -491,10 +505,10 @@ func fileCategory(name string, isDir bool) string {
 
 func appPathDisplay(root, cur *scanner.Node) string {
 	if cur != nil {
-		return cur.Path
+		return format.SanitizeDisplay(cur.Path)
 	}
 	if root != nil {
-		return root.Path
+		return format.SanitizeDisplay(root.Path)
 	}
 	return "directory"
 }
