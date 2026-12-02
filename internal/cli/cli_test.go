@@ -8,9 +8,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"howett.net/plist"
 
+	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/caches"
 	"github.com/jeon/macdisk/internal/dupes"
@@ -245,5 +247,81 @@ func TestCLICachesAndAppsFixtures(t *testing.T) {
 	}
 	if _, err := os.Stat(prefPath); !os.IsNotExist(err) {
 		t.Fatalf("preference plist still exists after apps remove --data-only")
+	}
+}
+
+func TestCLIAgentsFixtures(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	oldTime := time.Now().Add(-48 * time.Hour)
+
+	codexArch := filepath.Join(home, ".codex", "archived_sessions", "rollout-1.jsonl")
+	codexCache := filepath.Join(home, ".codex", "cache", "tmp.bin")
+	codexDB := filepath.Join(home, ".codex", "thread_history_1.sqlite")
+	for _, tc := range []struct {
+		path string
+		size int
+	}{
+		{codexArch, 8192},
+		{codexCache, 16384},
+		{codexDB, 32768},
+	} {
+		if err := os.MkdirAll(filepath.Dir(tc.path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(tc.path, make([]byte, tc.size), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(tc.path, oldTime, oldTime)
+	}
+
+	backend := &cliMockBackend{}
+	deleter := fsutil.NewSafeDeleter(backend, home, "")
+	appCfg := apps.Config{HomeDir: home}
+	deps := AppDeps{HomeDir: home, Deleter: deleter, AppConfig: &appCfg}
+
+	// agents --json
+	out, err := runCLICommand(t, deps, "agents", "--json")
+	if err != nil {
+		t.Fatalf("agents --json failed: %v", err)
+	}
+	var scanRes agents.ScanResult
+	if err := json.Unmarshal([]byte(out), &scanRes); err != nil {
+		t.Fatalf("invalid agents JSON: %v", err)
+	}
+	if len(scanRes.Agents) != 1 || scanRes.Agents[0].ID != "codex" {
+		t.Fatalf("unexpected agents scan result: %+v", scanRes)
+	}
+	if scanRes.TotalProtected == 0 {
+		t.Fatalf("expected non-zero TotalProtected")
+	}
+
+	// agents --agent codex --json
+	detailOut, err := runCLICommand(t, deps, "agents", "--agent", "codex", "--json")
+	if err != nil {
+		t.Fatalf("agents --agent codex --json failed: %v", err)
+	}
+	var agSum agents.AgentSummary
+	if err := json.Unmarshal([]byte(detailOut), &agSum); err != nil {
+		t.Fatalf("invalid agent summary JSON: %v", err)
+	}
+	if len(agSum.Items) != 2 {
+		t.Fatalf("expected 2 cleanable codex items, got %d", len(agSum.Items))
+	}
+
+	// agents clean --safe --dry-run --json
+	dryOut, err := runCLICommand(t, deps, "agents", "clean", "--safe", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("agents clean --safe --dry-run failed: %v", err)
+	}
+	var dryRep agents.CleanReport
+	if err := json.Unmarshal([]byte(dryOut), &dryRep); err != nil {
+		t.Fatalf("invalid clean report JSON: %v", err)
+	}
+	if len(backend.trashed) != 0 || len(dryRep.Results) != 2 {
+		t.Fatalf("unexpected dry-run clean result: trashed=%d results=%d", len(backend.trashed), len(dryRep.Results))
+	}
+	if _, err := os.Stat(codexDB); err != nil {
+		t.Fatalf("protected sqlite missing: %v", err)
 	}
 }

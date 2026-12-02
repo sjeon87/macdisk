@@ -15,6 +15,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/caches"
 	"github.com/jeon/macdisk/internal/dupes"
@@ -67,6 +68,12 @@ type dupesScanDoneMsg struct {
 
 type appsScanDoneMsg struct {
 	Result *apps.ScanResult
+	Err    error
+	Gen    int
+}
+
+type agentsScanDoneMsg struct {
+	Result *agents.ScanResult
 	Err    error
 	Gen    int
 }
@@ -170,6 +177,7 @@ type Model struct {
 	large      largeModel
 	dupes      dupesModel
 	apps       appsModel
+	agents     agentsModel
 
 	scanTracker   *scanProgressTracker
 	dupesTracker  *dupesProgressTracker
@@ -213,8 +221,9 @@ func NewModel(cfg Config) Model {
 		explorer:     newExplorerModel(cfg.UseApparent),
 		caches:       newCachesModel(),
 		large:        newLargeModel(cfg.UseApparent),
-		dupes:        newDupesModel(),
-		apps:         newAppsModel(),
+		dupes:         newDupesModel(),
+		apps:          newAppsModel(),
+		agents:        newAgentsModel(),
 		scanTracker:   &scanProgressTracker{},
 		dupesTracker:  &dupesProgressTracker{},
 		deleteTracker: &deleteProgressTracker{},
@@ -337,6 +346,13 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.apps.setResult(msg.Result, msg.Err)
 		return m, nil
 
+	case agentsScanDoneMsg:
+		if msg.Gen != m.gens["agents"] {
+			return m, nil
+		}
+		m.agents.setResult(msg.Result, msg.Err)
+		return m, nil
+
 	case deleteDoneMsg:
 		m.deleting = false
 		return m, m.handleDeleteDone(msg)
@@ -413,10 +429,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.switchTab(TabDupes)
 		case "5":
 			return m, m.switchTab(TabApps)
+		case "6":
+			return m, m.switchTab(TabAgents)
 		case "tab":
-			return m, m.switchTab((m.activeTab + 1) % 5)
+			return m, m.switchTab((m.activeTab + 1) % 6)
 		case "shift+tab":
-			return m, m.switchTab((m.activeTab + 4) % 5)
+			return m, m.switchTab((m.activeTab + 5) % 6)
 		}
 
 		var cmd tea.Cmd
@@ -431,6 +449,8 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = m.dupes.update(msg, m.bodyHeight(), &m)
 		case TabApps:
 			cmd = m.apps.update(msg, m.bodyHeight(), &m)
+		case TabAgents:
+			cmd = m.agents.update(msg, m.bodyHeight(), &m)
 		}
 		return m, cmd
 	}
@@ -478,6 +498,8 @@ func (m Model) View() string {
 		body = m.dupes.view(w, bodyH, m.spinner)
 	case TabApps:
 		body = m.apps.view(w, bodyH, m.spinner)
+	case TabAgents:
+		body = m.agents.view(w, bodyH, m.spinner)
 	}
 
 	out := header + "\n" + body + "\n" + footer
@@ -553,8 +575,8 @@ func (m *Model) renderHeader(width int) string {
 
 	top := joinLeftRight(titleStyle.Render("macdisk"), mutedStyle.Render(volText), width)
 
-	tabs := make([]string, 0, 5)
-	for i := TabExplorer; i <= TabApps; i++ {
+	tabs := make([]string, 0, 6)
+	for i := TabExplorer; i <= TabAgents; i++ {
 		label := fmt.Sprintf("[%d] %s", int(i)+1, i.String())
 		if i == m.activeTab {
 			tabs = append(tabs, activeTabStyle.Render(label))
@@ -579,6 +601,8 @@ func (m *Model) renderFooter(width int) string {
 		hints = "↑/↓: move | h/l: switch pane | Space: mark | k: keep oldest | K: keep newest | [/]: min size | d: Trash | D: Permanent | ?: help"
 	case TabApps:
 		hints = "v: apps/orphans | Enter/l: artifacts | Space: toggle | c: data only | d: Trash | D: Permanent | r: rescan | ?: help"
+	case TabAgents:
+		hints = "Enter/l: items | Space: toggle | S: SAFE | t: age | f: kind | s: sort | o: Finder | d: Trash | D: Permanent | r: rescan | ?: help"
 	}
 
 	statusLine := mutedStyle.Render("Press ? for shortcuts, q to quit.")
@@ -643,6 +667,10 @@ func (m *Model) ensureTabLoaded(tab Tab) tea.Cmd {
 		if !m.apps.loaded && !m.apps.scanning {
 			return m.startAppsScan()
 		}
+	case TabAgents:
+		if !m.agents.loaded && !m.agents.scanning {
+			return m.startAgentsScan()
+		}
 	}
 	return nil
 }
@@ -665,7 +693,7 @@ func (m *Model) cancelAll() {
 }
 
 func (m *Model) anyScanning() bool {
-	return m.explorer.scanning || m.caches.scanning || m.large.scanning || m.dupes.scanning || m.apps.scanning
+	return m.explorer.scanning || m.caches.scanning || m.large.scanning || m.dupes.scanning || m.apps.scanning || m.agents.scanning
 }
 
 func (m *Model) startExplorerScan() tea.Cmd {
@@ -750,6 +778,17 @@ func (m *Model) startAppsScan() tea.Cmd {
 	}
 }
 
+func (m *Model) startAgentsScan() tea.Cmd {
+	ctx, gen := m.nextContext("agents")
+	m.agents.scanning = true
+	m.agents.scanErr = ""
+	home := m.cfg.HomeDir
+	return func() tea.Msg {
+		res, err := agents.Scan(ctx, agents.ScanOptions{HomeDir: home})
+		return agentsScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+}
+
 func (m *Model) executeDeleteCmd(tag string, mode fsutil.DeleteMode, items []DeleteTarget) tea.Cmd {
 	deleter := m.cfg.Deleter
 	tracker := m.deleteTracker
@@ -817,6 +856,8 @@ func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
 		m.explorer.rebuildVisible()
 	case "apps":
 		m.apps.applyDelete(msg.Succeeded)
+	case "agents":
+		m.agents.applyDelete(msg.Succeeded)
 	}
 
 	actionVerb := "Moved"
@@ -838,6 +879,11 @@ func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
 	if msg.ActionTag == "caches" || msg.ActionTag == "caches-children" {
 		if !m.cfg.DisableAutoScan {
 			cmds = append(cmds, m.startCachesScan())
+		}
+	}
+	if msg.ActionTag == "agents" {
+		if !m.cfg.DisableAutoScan {
+			cmds = append(cmds, m.startAgentsScan())
 		}
 	}
 	return tea.Batch(cmds...)

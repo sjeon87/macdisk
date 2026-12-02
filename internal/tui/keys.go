@@ -6,7 +6,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 )
 
-// Tab identifies one of the five main views in the TUI.
+// Tab identifies one of the six main views in the TUI.
 type Tab int
 
 const (
@@ -15,6 +15,7 @@ const (
 	TabLarge
 	TabDupes
 	TabApps
+	TabAgents
 )
 
 // ParseTab parses a tab name string into a Tab value.
@@ -30,6 +31,8 @@ func ParseTab(name string) (Tab, bool) {
 		return TabDupes, true
 	case "apps", "app":
 		return TabApps, true
+	case "agents", "agent", "ai":
+		return TabAgents, true
 	default:
 		return TabExplorer, false
 	}
@@ -48,6 +51,8 @@ func (t Tab) String() string {
 		return "Duplicates"
 	case TabApps:
 		return "Apps"
+	case TabAgents:
+		return "Agents"
 	default:
 		return "Explorer"
 	}
@@ -59,7 +64,7 @@ func RenderHelpOverlay(width, height int) string {
 		titleStyle.Render("macdisk Keyboard Shortcuts"),
 		"",
 		normalTextStyle.Render("Global"),
-		"  1..5        Switch tab",
+		"  1..6        Switch tab",
 		"  Tab/S-Tab   Cycle tabs",
 		"  ?           Toggle help",
 		"  q / Ctrl+C  Quit",
@@ -98,6 +103,13 @@ func RenderHelpOverlay(width, height int) string {
 		"  Enter / Esc Focus artifacts / return to list",
 		"  Space / c   Toggle items / select Library data only",
 		"  d / D / r   Move to Trash / Permanent delete / rescan",
+		"",
+		normalTextStyle.Render("Agents"),
+		"  Enter / Esc Focus items / return to agent list",
+		"  Space / S   Toggle items / select SAFE items",
+		"  t / f / s   Cycle min age / kind filter / sort",
+		"  o / d / D   Reveal in Finder / Move to Trash / Permanent delete",
+		"  r           Rescan AI agent directories",
 		"",
 		mutedStyle.Render("Press ? or Esc to close help."),
 	}, "\n")

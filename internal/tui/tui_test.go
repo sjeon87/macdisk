@@ -14,6 +14,7 @@ import (
 	"github.com/muesli/termenv"
 	"golang.org/x/text/unicode/norm"
 
+	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/caches"
 	"github.com/jeon/macdisk/internal/dupes"
@@ -100,7 +101,7 @@ func TestTUINavigationTabSwitchAndHelp(t *testing.T) {
 		t.Fatalf("narrow view missing file entry")
 	}
 
-	// Switch across all 5 tabs.
+	// Switch across all 6 tabs.
 	for _, tc := range []struct {
 		key  rune
 		want string
@@ -109,6 +110,7 @@ func TestTUINavigationTabSwitchAndHelp(t *testing.T) {
 		{'3', "Large & Old Files"},
 		{'4', "Duplicate Files"},
 		{'5', "Apps & Leftovers"},
+		{'6', "AI Agent Sessions & Caches"},
 		{'1', "Explorer"},
 	} {
 		next, _ = m.Update(keyRune(tc.key))
@@ -303,6 +305,45 @@ func TestTUILayoutFitsTerminalBounds(t *testing.T) {
 			},
 		}},
 	}, nil)
+	m.agents.setResult(&agents.ScanResult{
+		Agents: []agents.AgentSummary{{
+			ID:           "codex",
+			Name:         "Codex",
+			RootPath:     "/Users/test/.codex",
+			Detected:     true,
+			TotalBytes:   16384,
+			SessionBytes: 8192,
+			SessionCount: 1,
+			Items: []agents.SessionItem{
+				{
+					ID:          "s1",
+					AgentID:     "codex",
+					AgentName:   "Codex",
+					Kind:        agents.KindSession,
+					Safety:      agents.SafetyCaution,
+					Title:       "rollout-2026-11-01-test-session",
+					PrimaryPath: "/Users/test/.codex/sessions/rollout.jsonl",
+					SizeBytes:   8192,
+					ModTime:     now.Add(-48 * time.Hour),
+					Age:         48 * time.Hour,
+				},
+				{
+					ID:          "cache",
+					AgentID:     "codex",
+					AgentName:   "Codex",
+					Kind:        agents.KindCache,
+					Safety:      agents.SafetySafe,
+					Title:       "Codex Cache",
+					PrimaryPath: "/Users/test/.codex/cache",
+					SizeBytes:   8192,
+					ModTime:     now.Add(-48 * time.Hour),
+					Age:         48 * time.Hour,
+				},
+			},
+		}},
+		TotalCleanable: 16384,
+		TotalSessions:  1,
+	}, nil)
 
 	sizes := []struct{ w, h int }{
 		{80, 24},
@@ -312,7 +353,7 @@ func TestTUILayoutFitsTerminalBounds(t *testing.T) {
 	for _, sz := range sizes {
 		next, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
 		m = next.(Model)
-		for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps} {
+		for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents} {
 			m.activeTab = tab
 			assertViewFitsBounds(t, fmt.Sprintf("%s_%dx%d", tab.String(), sz.w, sz.h), m.View(), sz.w, sz.h)
 		}
@@ -394,5 +435,54 @@ func TestTUICachesFullRowHighlight(t *testing.T) {
 	}
 	if !foundSelected {
 		t.Fatalf("selected cache target %q not rendered", targets[0].Name)
+	}
+}
+
+func TestTUIAgentsActiveSessionProtected(t *testing.T) {
+	m, _, _ := buildTestModel(t)
+	now := time.Now()
+	m.agents.setResult(&agents.ScanResult{
+		Agents: []agents.AgentSummary{{
+			ID:           "antigravity-cli",
+			Name:         "Antigravity CLI",
+			RootPath:     "/Users/test/.gemini/antigravity-cli",
+			Detected:     true,
+			TotalBytes:   8192,
+			SessionBytes: 8192,
+			SessionCount: 1,
+			ActiveCount:  1,
+			Items: []agents.SessionItem{{
+				ID:          "conv:active-1",
+				AgentID:     "antigravity-cli",
+				AgentName:   "Antigravity CLI",
+				Kind:        agents.KindSession,
+				Safety:      agents.SafetyActive,
+				Title:       "active-1",
+				PrimaryPath: "/Users/test/.gemini/antigravity-cli/conversations/active-1.db",
+				SizeBytes:   8192,
+				ModTime:     now.Add(-5 * time.Minute),
+				Age:         5 * time.Minute,
+				Active:      true,
+			}},
+		}},
+		TotalCleanable: 8192,
+		TotalSessions:  1,
+	}, nil)
+
+	next, _ := m.Update(keyRune('6'))
+	m = next.(Model)
+	next, _ = m.Update(keyType(tea.KeyEnter))
+	m = next.(Model)
+	next, _ = m.Update(keyRune(' '))
+	m = next.(Model)
+
+	if len(m.agents.selected) != 0 {
+		t.Fatalf("expected active session to remain unselected")
+	}
+	if !strings.Contains(m.toast, "Active session") {
+		t.Fatalf("expected active protection toast, got %q", m.toast)
+	}
+	if !strings.Contains(m.View(), "[ACTIVE]") {
+		t.Fatalf("expected [ACTIVE] badge in Agents view")
 	}
 }

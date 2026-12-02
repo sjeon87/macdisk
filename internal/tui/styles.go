@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"github.com/rivo/uniseg"
 
+	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/caches"
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/treemap"
@@ -136,6 +137,36 @@ func RenderSafetyBadgeSelected(level caches.SafetyLevel) string {
 		return badgeTrashStyle.Background(colorSelectedBg).Render("[TRASH]  ")
 	default:
 		return mutedStyle.Bold(true).Background(colorSelectedBg).Render("[OTHER]  ")
+	}
+}
+
+// RenderAgentSafetyBadge renders an agent item safety badge with optional selection background.
+func RenderAgentSafetyBadge(level agents.SafetyLevel, selected bool) string {
+	switch level {
+	case agents.SafetySafe:
+		st := badgeSafeStyle
+		if selected {
+			st = st.Background(colorSelectedBg)
+		}
+		return st.Render("[SAFE]   ")
+	case agents.SafetyCaution:
+		st := badgeCautionStyle
+		if selected {
+			st = st.Background(colorSelectedBg)
+		}
+		return st.Render("[CAUTION]")
+	case agents.SafetyActive:
+		st := badgeTrashStyle
+		if selected {
+			st = st.Background(colorSelectedBg)
+		}
+		return st.Render("[ACTIVE] ")
+	default:
+		st := mutedStyle
+		if selected {
+			st = st.Bold(true).Background(colorSelectedBg)
+		}
+		return st.Render("[OTHER]  ")
 	}
 }
 

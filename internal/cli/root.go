@@ -76,7 +76,7 @@ func NewRootCmd(rawDeps AppDeps) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tab, ok := tui.ParseTab(tabName)
 			if !ok {
-				return fmt.Errorf("unknown tab %q: use explorer, caches, large, dupes, or apps", tabName)
+				return fmt.Errorf("unknown tab %q: use explorer, caches, large, dupes, apps, or agents", tabName)
 			}
 			targetPath := deps.HomeDir
 			if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
@@ -98,7 +98,7 @@ func NewRootCmd(rawDeps AppDeps) *cobra.Command {
 	rootCmd.SetErr(deps.Stderr)
 	rootCmd.SetIn(deps.Stdin)
 
-	rootCmd.Flags().StringVar(&tabName, "tab", "explorer", "Initial tab: explorer, caches, large, dupes, or apps")
+	rootCmd.Flags().StringVar(&tabName, "tab", "explorer", "Initial tab: explorer, caches, large, dupes, apps, or agents")
 	rootCmd.Flags().BoolVar(&useApparent, "apparent", false, "Show apparent file sizes instead of allocated disk blocks")
 	rootCmd.Flags().BoolVar(&oneFileSystem, "one-file-system", false, "Stay on the root filesystem when scanning")
 
@@ -119,6 +119,7 @@ func NewRootCmd(rawDeps AppDeps) *cobra.Command {
 		newLargeCmd(deps),
 		newDupesCmd(deps),
 		newAppsCmd(deps),
+		newAgentsCmd(deps),
 		newTrashCmd(deps),
 	)
 

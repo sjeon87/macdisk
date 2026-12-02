@@ -9,6 +9,7 @@
 - **Large and Old File Finder**: Filters files by minimum size and age. Ranks files by size, age, or stale score.
 - **Duplicate File Finder**: Compares files through a four-stage pipeline (file size, partial hash, and full SHA-256 hash). Skips hardlinks and symlinks.
 - **App Uninstaller and Leftover Cleaner**: Reads `Info.plist` files to link `/Applications` and `~/Applications` bundles with `~/Library` data. Identifies orphaned reverse-DNS folders from deleted apps.
+- **AI Agent Session Analyzer and Cleaner**: Inspects Codex, Antigravity, Gemini CLI, Hermes, Claude Code, OpenCode, Windsurf, Cursor, Claude Desktop, Copilot, and Pi directories. Separates cleanable sessions, caches, logs, and snapshots from protected databases and config files.
 
 ## Build and Install
 
@@ -38,7 +39,7 @@ Launch the interactive TUI with `./bin/macdisk` or `./bin/macdisk [path]`.
 
 | Key | Scope | Action |
 |---|---|---|
-| `1`..`5` | Global | Switch to Explorer, Caches, Large, Duplicates, or Apps |
+| `1`..`6` | Global | Switch to Explorer, Caches, Large, Duplicates, Apps, or Agents |
 | `Tab` / `Shift+Tab` | Global | Cycle through tabs |
 | `?` | Global | Toggle help overlay |
 | `q` / `Ctrl+C` | Global | Cancel active scans and quit |
@@ -49,11 +50,12 @@ Launch the interactive TUI with `./bin/macdisk` or `./bin/macdisk [path]`.
 | `u` | All Tabs | Clear selection |
 | `/` | Explorer | Filter entries by name |
 | `s` / `a` / `m` | Explorer | Cycle sort, size mode, or treemap layout |
-| `S` | Caches | Select all `SAFE` cache targets |
-| `[` / `]` / `t` | Large / Duplicates | Adjust minimum size or age filter |
+| `S` | Caches / Agents | Select all `SAFE` targets or agent items |
+| `[` / `]` / `t` | Large / Dupes / Agents | Adjust minimum size or age filter |
+| `f` | Agents | Cycle kind filter (`All`, `Sessions`, `Caches & Logs`, `Snapshots`) |
 | `k` / `K` | Duplicates | Mark all copies except oldest or newest |
 | `v` / `c` | Apps | Switch apps or orphans, or select Library data only |
-| `o` | Explorer / Large / Duplicates | Reveal item in Finder |
+| `o` | Explorer / Large / Dupes / Agents | Reveal item in Finder |
 | `d` | All Tabs | Move selected items to Trash |
 | `D` | All Tabs | Delete selected items permanently |
 | `r` | All Tabs | Rescan active view |
@@ -86,6 +88,12 @@ Run `./bin/macdisk --help` to inspect all options.
 ./bin/macdisk apps --leftovers
 ./bin/macdisk apps inspect com.example.App
 ./bin/macdisk apps remove com.example.App --data-only --dry-run
+
+# Inspect and clean AI agent sessions, caches, logs, and snapshots
+./bin/macdisk agents
+./bin/macdisk agents --agent codex --top 20
+./bin/macdisk agents clean --safe --dry-run
+./bin/macdisk agents clean --agent codex --older-than 30d --dry-run
 
 # Move paths to Trash safely
 ./bin/macdisk trash /path/to/old-file --dry-run
