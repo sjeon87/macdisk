@@ -36,7 +36,7 @@ type ConfirmModal struct {
 // NewConfirmModal initializes a reusable confirmation modal.
 func NewConfirmModal() ConfirmModal {
 	ti := textinput.New()
-	ti.Placeholder = "Type DELETE"
+	ti.Placeholder = "DELETE"
 	ti.CharLimit = 12
 	ti.Width = 24
 	return ConfirmModal{Input: ti}
