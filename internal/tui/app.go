@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/fsutil"
 	"github.com/jeon/macdisk/internal/scanner"
+	"github.com/jeon/macdisk/internal/support"
 )
 
 // Config configures the interactive terminal user interface.
@@ -38,6 +40,10 @@ type Config struct {
 	DisableAutoScan bool
 	// DevResolver finds developer tool executables. Nil means the default resolver.
 	DevResolver *devtools.Resolver
+	// OpenURL opens a web URL in the browser. Nil uses macOS open.
+	OpenURL func(string) error
+	// PostExitWriter receives the optional post-exit support summary. Nil uses os.Stdout.
+	PostExitWriter io.Writer
 }
 
 type volumeInfoMsg struct {
@@ -93,6 +99,11 @@ type deleteDoneMsg struct {
 type revealDoneMsg struct {
 	Path string
 	Err  error
+}
+
+type openURLDoneMsg struct {
+	URL string
+	Err error
 }
 
 type scanTickMsg struct{}
@@ -204,8 +215,10 @@ type Model struct {
 	dupesTracker  *dupesProgressTracker
 	deleteTracker *deleteProgressTracker
 	devTracker    *devtoolsProgressTracker
-	cancels       map[string]context.CancelFunc
-	gens          map[string]int
+	cancels           map[string]context.CancelFunc
+	gens              map[string]int
+	sessionFreedBytes int64
+	supportOpened     bool
 }
 
 // NewModel creates a root Model from cfg.
@@ -264,8 +277,27 @@ func NewModel(cfg Config) Model {
 func Run(cfg Config) error {
 	m := NewModel(cfg)
 	p := tea.NewProgram(m, tea.WithAltScreen())
-	_, err := p.Run()
-	return err
+	finalModel, err := p.Run()
+	if err != nil {
+		return err
+	}
+	if fm, ok := finalModel.(Model); ok {
+		fm.printPostExitSummary()
+	}
+	return nil
+}
+
+func (m Model) printPostExitSummary() {
+	if m.supportOpened || m.sessionFreedBytes <= 0 {
+		return
+	}
+	out := m.cfg.PostExitWriter
+	if out == nil {
+		out = os.Stdout
+	}
+	_, _ = support.MaybePrintTUISummary(out, m.sessionFreedBytes, support.Options{
+		HomeDir: m.cfg.HomeDir,
+	})
 }
 
 // Init starts initial volume lookup and initial tab scan.
@@ -402,6 +434,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case openURLDoneMsg:
+		if msg.Err != nil {
+			m.setToast("Open support link failed: "+msg.Err.Error(), true)
+		} else {
+			m.supportOpened = true
+			m.setToast("Opened "+msg.URL, false)
+		}
+		return m, nil
+
 	case tea.KeyMsg:
 		if msg.String() == "ctrl+c" {
 			m.cancelAll()
@@ -443,8 +484,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 
 		if m.showHelp {
-			if msg.String() == "?" || msg.String() == "esc" || msg.String() == "q" {
+			switch msg.String() {
+			case "?", "esc", "q":
 				m.showHelp = false
+			case "b":
+				m.showHelp = false
+				return m, m.openSupportURLCmd()
 			}
 			return m, nil
 		}
@@ -916,6 +961,9 @@ func (m *Model) executeDeleteCmd(tag string, mode fsutil.DeleteMode, items []Del
 }
 
 func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
+	if msg.FreedBytes > 0 {
+		m.sessionFreedBytes += msg.FreedBytes
+	}
 	switch msg.ActionTag {
 	case "explorer":
 		m.explorer.applyDelete(msg.Succeeded)
@@ -1019,6 +1067,9 @@ func (m *Model) startDevtoolsRun(queue []devtools.Status) tea.Cmd {
 }
 
 func (m *Model) handleDevtoolsDone(msg devtoolsDoneMsg) tea.Cmd {
+	if msg.Report.FreedBytes > 0 {
+		m.sessionFreedBytes += msg.Report.FreedBytes
+	}
 	m.devtools.phase = devPhaseResults
 	m.devtools.report = msg.Report
 	m.devtools.runErr = ""
@@ -1083,6 +1134,25 @@ func revealInFinderCmd(path string) tea.Cmd {
 		err := exec.Command("open", "-R", path).Run()
 		return revealDoneMsg{Path: path, Err: err}
 	}
+}
+
+func (m *Model) openSupportURLCmd() tea.Cmd {
+	opener := m.cfg.OpenURL
+	if opener == nil {
+		opener = openBrowserURL
+	}
+	homeDir := m.cfg.HomeDir
+	return func() tea.Msg {
+		err := opener(support.URL)
+		if err == nil && homeDir != "" {
+			_ = support.RecordShown(support.DefaultStatePath(homeDir), time.Now())
+		}
+		return openURLDoneMsg{URL: support.URL, Err: err}
+	}
+}
+
+func openBrowserURL(rawURL string) error {
+	return exec.Command("open", rawURL).Run()
 }
 
 func scanProgressTickCmd() tea.Cmd {

@@ -1,7 +1,9 @@
 package tui
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -17,10 +19,12 @@ import (
 	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/caches"
+	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/fsutil"
 	"github.com/jeon/macdisk/internal/large"
 	"github.com/jeon/macdisk/internal/scanner"
+	"github.com/jeon/macdisk/internal/support"
 )
 
 type testMockBackend struct {
@@ -558,5 +562,110 @@ func TestTUIManualRescanUpdatesVolume(t *testing.T) {
 	m = next.(Model)
 	if _, ok := findVolumeInfoMsg(cmd); ok {
 		t.Fatalf("typing r in explorer filter input should not trigger volume refresh")
+	}
+}
+
+func TestTUIHelpOverlaySupportShortcut(t *testing.T) {
+	m, _, _ := buildTestModel(t)
+	var openedURL string
+	m.cfg.OpenURL = func(rawURL string) error {
+		openedURL = rawURL
+		return nil
+	}
+
+	next, _ := m.Update(keyRune('?'))
+	m = next.(Model)
+	view := m.View()
+	if !strings.Contains(view, support.URL) || !strings.Contains(view, "press b to open") {
+		t.Fatalf("help overlay missing support footer:\n%s", view)
+	}
+
+	next, cmd := m.Update(keyRune('b'))
+	m = next.(Model)
+	if m.showHelp {
+		t.Fatalf("expected help overlay to close after pressing b")
+	}
+	if cmd == nil {
+		t.Fatalf("expected open support URL command after pressing b")
+	}
+	msg := cmd()
+	next, _ = m.Update(msg)
+	m = next.(Model)
+
+	if openedURL != support.URL {
+		t.Fatalf("openedURL = %q, want %q", openedURL, support.URL)
+	}
+	if !m.supportOpened {
+		t.Fatalf("expected supportOpened = true after successful open")
+	}
+	if m.toastIsErr || m.toast != "Opened "+support.URL {
+		t.Fatalf("unexpected toast: %q (err=%t)", m.toast, m.toastIsErr)
+	}
+	if _, err := os.Stat(support.DefaultStatePath(m.cfg.HomeDir)); err != nil {
+		t.Fatalf("expected support state file after opening URL: %v", err)
+	}
+
+	// Failed open leaves supportOpened false and shows an error toast.
+	m.supportOpened = false
+	m.cfg.OpenURL = func(string) error {
+		return errors.New("browser missing")
+	}
+	next, _ = m.Update(keyRune('?'))
+	m = next.(Model)
+	next, cmd = m.Update(keyRune('b'))
+	m = next.(Model)
+	if cmd == nil {
+		t.Fatalf("expected open support URL command on failure test")
+	}
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+	if m.supportOpened {
+		t.Fatalf("expected supportOpened = false after failed open")
+	}
+	if !m.toastIsErr || !strings.Contains(m.toast, "browser missing") {
+		t.Fatalf("expected error toast on failed open, got %q (err=%t)", m.toast, m.toastIsErr)
+	}
+}
+
+func TestTUISessionFreedBytesAccumulation(t *testing.T) {
+	m, _, _ := buildTestModel(t)
+	var exitBuf bytes.Buffer
+	m.cfg.PostExitWriter = &exitBuf
+
+	next, _ := m.Update(deleteDoneMsg{
+		ActionTag:  "explorer",
+		Mode:       fsutil.ModeTrash,
+		FreedBytes: 512 << 20,
+	})
+	m = next.(Model)
+	if m.sessionFreedBytes != 512<<20 {
+		t.Fatalf("sessionFreedBytes after delete = %d, want %d", m.sessionFreedBytes, 512<<20)
+	}
+
+	next, _ = m.Update(devtoolsDoneMsg{
+		Report: devtools.Report{
+			FreedBytes: 768 << 20,
+		},
+	})
+	m = next.(Model)
+	want := int64(512+768) << 20
+	if m.sessionFreedBytes != want {
+		t.Fatalf("sessionFreedBytes after devtools = %d, want %d", m.sessionFreedBytes, want)
+	}
+
+	next, _ = m.Update(deleteDoneMsg{
+		ActionTag:  "explorer",
+		Mode:       fsutil.ModeTrash,
+		FreedBytes: -100,
+	})
+	m = next.(Model)
+	if m.sessionFreedBytes != want {
+		t.Fatalf("negative FreedBytes changed sessionFreedBytes to %d, want %d", m.sessionFreedBytes, want)
+	}
+
+	// Non-TTY PostExitWriter does not emit output.
+	m.printPostExitSummary()
+	if exitBuf.Len() != 0 {
+		t.Fatalf("expected no post-exit summary on non-TTY writer, got %q", exitBuf.String())
 	}
 }

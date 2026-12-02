@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,16 +16,22 @@ import (
 	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/caches"
+	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/support"
 )
 
 type cliMockBackend struct {
 	trashed   []string
 	permanent []string
+	trashErr  error
 }
 
 func (m *cliMockBackend) Trash(_ context.Context, path string) error {
+	if m.trashErr != nil {
+		return m.trashErr
+	}
 	m.trashed = append(m.trashed, path)
 	return os.RemoveAll(path)
 }
@@ -36,6 +43,12 @@ func (m *cliMockBackend) PermanentDelete(_ context.Context, path string) error {
 
 func runCLICommand(t *testing.T, deps AppDeps, args ...string) (string, error) {
 	t.Helper()
+	stdout, _, err := runCLICommandWithStderr(t, deps, args...)
+	return stdout, err
+}
+
+func runCLICommandWithStderr(t *testing.T, deps AppDeps, args ...string) (string, string, error) {
+	t.Helper()
 	var stdout, stderr bytes.Buffer
 	deps.Stdout = &stdout
 	deps.Stderr = &stderr
@@ -45,7 +58,7 @@ func runCLICommand(t *testing.T, deps AppDeps, args ...string) (string, error) {
 	cmd := NewRootCmd(deps)
 	cmd.SetArgs(args)
 	err := cmd.Execute()
-	return stdout.String(), err
+	return stdout.String(), stderr.String(), err
 }
 
 func writeTestPlist(t *testing.T, path string, meta apps.BundleMeta) {
@@ -324,4 +337,191 @@ func TestCLIAgentsFixtures(t *testing.T) {
 	if _, err := os.Stat(codexDB); err != nil {
 		t.Fatalf("protected sqlite missing: %v", err)
 	}
+}
+
+func newSupportTestDeps(home string, appDirs []string, backend *cliMockBackend, devResolver *devtools.Resolver, now time.Time) AppDeps {
+	isTTY := true
+	appCfg := apps.Config{HomeDir: home, AppDirs: appDirs}
+	return AppDeps{
+		HomeDir:     home,
+		Deleter:     fsutil.NewSafeDeleter(backend, home, ""),
+		AppConfig:   &appCfg,
+		DevResolver: devResolver,
+		SupportOpts: &support.Options{
+			HomeDir:       home,
+			MinFreedBytes: 1024,
+			Now:           func() time.Time { return now },
+			Getenv:        func(string) string { return "" },
+			IsTTY:         &isTTY,
+		},
+	}
+}
+
+func assertSupportNotice(t *testing.T, label, stdout, stderr string) {
+	t.Helper()
+	if strings.Contains(stdout, support.URL) {
+		t.Fatalf("%s leaked support URL into stdout: %q", label, stdout)
+	}
+	if !strings.Contains(stderr, support.URL) || !strings.Contains(stderr, support.DisableEnv+"=1") {
+		t.Fatalf("%s missing support notice on stderr: %q", label, stderr)
+	}
+}
+
+func TestCLISupportNoticeOnStderr(t *testing.T) {
+	now := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+
+	// 1-5: trash dry-run, json, failure, success, and cooldown.
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	work := filepath.Join(home, "work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	payload := bytes.Repeat([]byte("A"), 8192)
+	f1 := filepath.Join(work, "one.bin")
+	f2 := filepath.Join(work, "two.bin")
+	f3 := filepath.Join(work, "three.bin")
+	for _, p := range []string{f1, f2, f3} {
+		if err := os.WriteFile(p, payload, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	backend := &cliMockBackend{}
+	deps := newSupportTestDeps(home, []string{filepath.Join(root, "Applications")}, backend, nil, now)
+
+	// 1. trash --dry-run does not print to stderr or create support.json.
+	_, stderr, err := runCLICommandWithStderr(t, deps, "trash", f1, "--dry-run")
+	if err != nil {
+		t.Fatalf("trash --dry-run failed: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("trash --dry-run printed stderr: %q", stderr)
+	}
+	if _, statErr := os.Stat(support.DefaultStatePath(home)); !os.IsNotExist(statErr) {
+		t.Fatalf("trash --dry-run created support.json: %v", statErr)
+	}
+
+	// 2. trash --yes --json does not print to stderr and emits valid JSON on stdout.
+	stdout, stderr, err := runCLICommandWithStderr(t, deps, "trash", f1, "--yes", "--json")
+	if err != nil {
+		t.Fatalf("trash --yes --json failed: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("trash --yes --json printed stderr: %q", stderr)
+	}
+	var records []fsutil.DeleteRecord
+	if err := json.Unmarshal([]byte(stdout), &records); err != nil || len(records) != 1 {
+		t.Fatalf("invalid trash --json output: err=%v out=%q", err, stdout)
+	}
+
+	// 3. Failed trash --yes returns error and leaves stderr empty.
+	backend.trashErr = errors.New("trash failed")
+	_, stderr, err = runCLICommandWithStderr(t, deps, "trash", f2, "--yes")
+	if err == nil {
+		t.Fatalf("expected error from failing trash backend")
+	}
+	if stderr != "" {
+		t.Fatalf("failed trash printed stderr: %q", stderr)
+	}
+	backend.trashErr = nil
+
+	// 4. Successful trash --yes prints notice on stderr only and creates support.json.
+	stdout, stderr, err = runCLICommandWithStderr(t, deps, "trash", f2, "--yes")
+	if err != nil {
+		t.Fatalf("trash --yes failed: %v", err)
+	}
+	assertSupportNotice(t, "trash", stdout, stderr)
+	if _, err := os.Stat(support.DefaultStatePath(home)); err != nil {
+		t.Fatalf("expected support.json after trash: %v", err)
+	}
+
+	// 5. Second trash --yes in same HomeDir skips stderr notice due to 30-day cooldown.
+	_, stderr, err = runCLICommandWithStderr(t, deps, "trash", f3, "--yes")
+	if err != nil {
+		t.Fatalf("second trash --yes failed: %v", err)
+	}
+	if stderr != "" {
+		t.Fatalf("second trash --yes should respect cooldown, got stderr=%q", stderr)
+	}
+
+	// 6a. caches clean --target homebrew --yes in fresh HomeDir.
+	homeCaches := filepath.Join(t.TempDir(), "home")
+	hbFile := filepath.Join(homeCaches, "Library", "Caches", "Homebrew", "pkg.tar.gz")
+	if err := os.MkdirAll(filepath.Dir(hbFile), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hbFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depsCaches := newSupportTestDeps(homeCaches, nil, &cliMockBackend{}, nil, now)
+	stdout, stderr, err = runCLICommandWithStderr(t, depsCaches, "caches", "clean", "--target", "homebrew", "--yes")
+	if err != nil {
+		t.Fatalf("caches clean failed: %v", err)
+	}
+	assertSupportNotice(t, "caches clean", stdout, stderr)
+
+	// 6b. agents clean --safe --yes in fresh HomeDir.
+	homeAgents := filepath.Join(t.TempDir(), "home")
+	codexCache := filepath.Join(homeAgents, ".codex", "cache", "tmp.bin")
+	if err := os.MkdirAll(filepath.Dir(codexCache), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(codexCache, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depsAgents := newSupportTestDeps(homeAgents, nil, &cliMockBackend{}, nil, now)
+	stdout, stderr, err = runCLICommandWithStderr(t, depsAgents, "agents", "clean", "--safe", "--yes")
+	if err != nil {
+		t.Fatalf("agents clean failed: %v", err)
+	}
+	assertSupportNotice(t, "agents clean", stdout, stderr)
+
+	// 6c. apps remove Sample --data-only --yes in fresh HomeDir.
+	rootApps := t.TempDir()
+	homeApps := filepath.Join(rootApps, "home")
+	appDir := filepath.Join(rootApps, "Applications")
+	demoBundle := filepath.Join(appDir, "Sample.app")
+	writeTestPlist(t, filepath.Join(demoBundle, "Contents", "Info.plist"), apps.BundleMeta{
+		BundleID:     "com.example.Sample",
+		Name:         "Sample",
+		ShortVersion: "1.0",
+	})
+	if err := os.WriteFile(filepath.Join(demoBundle, "Contents", "bin"), payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prefPath := filepath.Join(homeApps, "Library", "Preferences", "com.example.Sample.plist")
+	if err := os.MkdirAll(filepath.Dir(prefPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prefPath, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	depsApps := newSupportTestDeps(homeApps, []string{appDir}, &cliMockBackend{}, nil, now)
+	stdout, stderr, err = runCLICommandWithStderr(t, depsApps, "apps", "remove", "Sample", "--data-only", "--yes")
+	if err != nil {
+		t.Fatalf("apps remove failed: %v", err)
+	}
+	assertSupportNotice(t, "apps remove", stdout, stderr)
+
+	// 6d. devtools run pnpm-store-prune --yes in fresh HomeDir.
+	rootDev := t.TempDir()
+	homeDev := filepath.Join(rootDev, "home")
+	binDev := filepath.Join(rootDev, "bin")
+	pnpmStore := filepath.Join(homeDev, "Library", "pnpm", "store", "v3")
+	if err := os.MkdirAll(pnpmStore, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pnpmStore, "pkg.tgz"), bytes.Repeat([]byte("P"), 128*1024), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	writeFakeTool(t, binDev, "pnpm", `rm -rf "`+pnpmStore+`"
+echo "Removed 1 package"`)
+	resolver := devtools.Resolver{HomeDir: homeDev, PathEnv: binDev + ":/bin", ExtraDirs: []string{}}
+	depsDev := newSupportTestDeps(homeDev, nil, &cliMockBackend{}, &resolver, now)
+	stdout, stderr, err = runCLICommandWithStderr(t, depsDev, "devtools", "run", "pnpm-store-prune", "--yes")
+	if err != nil {
+		t.Fatalf("devtools run failed: %v", err)
+	}
+	assertSupportNotice(t, "devtools run", stdout, stderr)
 }

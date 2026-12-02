@@ -14,6 +14,7 @@ import (
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/support"
 	"github.com/jeon/macdisk/internal/tui"
 )
 
@@ -27,6 +28,8 @@ type AppDeps struct {
 	AppConfig *apps.Config
 	// DevResolver finds developer tool executables for the devtools command.
 	DevResolver *devtools.Resolver
+	// SupportOpts overrides support notice checks in tests. Nil uses default checks.
+	SupportOpts *support.Options
 	Stdout      io.Writer
 	Stderr      io.Writer
 	Stdin       io.Reader
@@ -152,4 +155,18 @@ func confirmPrompt(in io.Reader, out io.Writer, prompt string) (bool, error) {
 	}
 	ans := strings.ToLower(strings.TrimSpace(line))
 	return ans == "y" || ans == "yes", nil
+}
+
+func maybePrintCLISupport(deps AppDeps, freedBytes int64, dryRun, asJSON bool) {
+	if dryRun || asJSON || freedBytes <= 0 {
+		return
+	}
+	opts := support.Options{HomeDir: deps.HomeDir}
+	if deps.SupportOpts != nil {
+		opts = *deps.SupportOpts
+		if opts.HomeDir == "" {
+			opts.HomeDir = deps.HomeDir
+		}
+	}
+	_, _ = support.MaybePrintCLISummary(deps.Stderr, freedBytes, opts)
 }

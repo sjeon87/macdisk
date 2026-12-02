@@ -82,6 +82,7 @@ func newTrashCmd(deps AppDeps) *cobra.Command {
 			if failed > 0 {
 				return fmt.Errorf("%d paths failed to remove", failed)
 			}
+			maybePrintCLISupport(deps, freed, dryRun, asJSON)
 			return nil
 		},
 	}

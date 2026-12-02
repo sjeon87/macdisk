@@ -4,6 +4,8 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/jeon/macdisk/internal/support"
 )
 
 // Tab identifies one of the seven main views in the TUI.
@@ -141,6 +143,7 @@ func RenderHelpOverlay(width, height int) string {
 		"  Enter       Confirm and run selected commands",
 		"  Esc         Cancel a running command",
 		"",
+		mutedStyle.Render("Support: " + support.URL + " (press b to open)"),
 		mutedStyle.Render("Press ? or Esc to close help."),
 	}, "\n")
 

@@ -167,6 +167,7 @@ func newCachesCleanCmd(deps AppDeps) *cobra.Command {
 			if report.Failed > 0 {
 				return fmt.Errorf("%d cache items failed to clean", report.Failed)
 			}
+			maybePrintCLISupport(deps, report.FreedBytes, dryRun, asJSON)
 			return nil
 		},
 	}

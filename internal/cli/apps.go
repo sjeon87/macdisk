@@ -217,6 +217,7 @@ func newAppsRemoveCmd(deps AppDeps) *cobra.Command {
 			if failed > 0 {
 				return fmt.Errorf("%d items failed to remove", failed)
 			}
+			maybePrintCLISupport(deps, freed, dryRun, asJSON)
 			return nil
 		},
 	}

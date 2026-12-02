@@ -1,5 +1,7 @@
 # macdisk
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-lungo-FFDD00?style=flat-square&logo=buymeacoffee&logoColor=000000)](https://www.buymeacoffee.com/lungo)
+
 `macdisk` is a macOS disk space analyzer and optimizer in Go. It provides an interactive terminal user interface (TUI) and scriptable CLI commands.
 
 ## Features
@@ -135,3 +137,9 @@ Each dev tool command has a kind and a safety level.
 `CAUTION` commands can remove data that you cannot get back easily: `brew autoremove`, `go clean -modcache`, `flutter pub cache clean --force`, `playwright uninstall --all`, `docker system prune --force`, `podman system prune --force`, `gem cleanup`, `mise --yes prune`, and `nix-collect-garbage --delete-old`. Only `--all` or an explicit ID selects them in the CLI. In the TUI, `O` and `S` do not select them.
 
 macdisk runs each command from your home folder, without a terminal input, with `HOMEBREW_NO_AUTO_UPDATE=1`, and with a 20-minute time limit (`--timeout`). A failed command does not stop the next command. The freed size counts only the linked cache folders, so Docker and other tools without a linked folder show `-`.
+
+## Support
+
+If `macdisk` frees disk space on your Mac, you can support the project on Buy Me a Coffee.
+
+<a href="https://www.buymeacoffee.com/lungo" target="_blank"><img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" alt="Buy Me a Coffee" height="45"></a>

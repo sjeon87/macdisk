@@ -192,6 +192,7 @@ func newDevtoolsRunCmd(deps AppDeps) *cobra.Command {
 			if report.Failed > 0 {
 				return fmt.Errorf("%d dev tool commands failed", report.Failed)
 			}
+			maybePrintCLISupport(deps, report.FreedBytes, false, asJSON)
 			return nil
 		},
 	}

@@ -248,6 +248,7 @@ func newAgentsCleanCmd(deps AppDeps) *cobra.Command {
 			if report.Failed > 0 {
 				return fmt.Errorf("%d AI agent paths failed to clean", report.Failed)
 			}
+			maybePrintCLISupport(deps, report.FreedBytes, dryRun, asJSON)
 			return nil
 		},
 	}
