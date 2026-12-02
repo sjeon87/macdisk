@@ -1,0 +1,791 @@
+package tui
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/charmbracelet/bubbles/spinner"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/lipgloss"
+
+	"github.com/jeon/macdisk/internal/apps"
+	"github.com/jeon/macdisk/internal/caches"
+	"github.com/jeon/macdisk/internal/dupes"
+	"github.com/jeon/macdisk/internal/format"
+	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/scanner"
+)
+
+// Config configures the interactive terminal user interface.
+type Config struct {
+	RootPath        string
+	HomeDir         string
+	VolumePath      string
+	InitialTab      Tab
+	UseApparent     bool
+	OneFileSystem   bool
+	Deleter         *fsutil.SafeDeleter
+	AppConfig       apps.Config
+	DisableAutoScan bool
+}
+
+type volumeInfoMsg struct {
+	Stats fsutil.VolumeStats
+	Err   error
+}
+
+type explorerScanDoneMsg struct {
+	Result *scanner.ScanResult
+	Err    error
+	Gen    int
+}
+
+type cachesScanDoneMsg struct {
+	Targets []caches.CacheTarget
+	Err     error
+	Gen     int
+}
+
+type largeScanDoneMsg struct {
+	Result *scanner.ScanResult
+	Err    error
+	Gen    int
+}
+
+type dupesScanDoneMsg struct {
+	Result *dupes.Result
+	Err    error
+	Gen    int
+}
+
+type appsScanDoneMsg struct {
+	Result *apps.ScanResult
+	Err    error
+	Gen    int
+}
+
+type deleteDoneMsg struct {
+	ActionTag  string
+	Mode       fsutil.DeleteMode
+	Succeeded  []DeleteTarget
+	Failed     int
+	FreedBytes int64
+	ErrMsg     string
+}
+
+type revealDoneMsg struct {
+	Path string
+	Err  error
+}
+
+type scanTickMsg struct{}
+
+type scanProgressTracker struct {
+	mu sync.Mutex
+	p  scanner.Progress
+}
+
+func (s *scanProgressTracker) Set(p scanner.Progress) {
+	s.mu.Lock()
+	s.p = p
+	s.mu.Unlock()
+}
+
+func (s *scanProgressTracker) Get() scanner.Progress {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.p
+}
+
+type dupesProgressTracker struct {
+	mu sync.Mutex
+	p  dupes.Progress
+}
+
+func (d *dupesProgressTracker) Set(p dupes.Progress) {
+	d.mu.Lock()
+	d.p = p
+	d.mu.Unlock()
+}
+
+func (d *dupesProgressTracker) Get() dupes.Progress {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.p
+}
+
+// Model is the root Bubble Tea model for macdisk.
+type Model struct {
+	cfg        Config
+	activeTab  Tab
+	width      int
+	height     int
+	showHelp   bool
+	modal      ConfirmModal
+	volume     fsutil.VolumeStats
+	hasVolume  bool
+	spinner    spinner.Model
+	toast      string
+	toastIsErr bool
+	toastUntil time.Time
+
+	sharedTree *scanner.Node
+	explorer   explorerModel
+	caches     cachesModel
+	large      largeModel
+	dupes      dupesModel
+	apps       appsModel
+
+	scanTracker  *scanProgressTracker
+	dupesTracker *dupesProgressTracker
+	cancels      map[string]context.CancelFunc
+	gens         map[string]int
+}
+
+// NewModel creates a root Model from cfg.
+func NewModel(cfg Config) Model {
+	if cfg.HomeDir == "" {
+		if h, err := os.UserHomeDir(); err == nil {
+			cfg.HomeDir = h
+		}
+	}
+	if cfg.RootPath == "" {
+		cfg.RootPath = cfg.HomeDir
+	}
+	if cfg.RootPath == "" {
+		cfg.RootPath = "/"
+	}
+	if cfg.VolumePath == "" {
+		cfg.VolumePath = "/"
+	}
+	if cfg.Deleter == nil {
+		cfg.Deleter = fsutil.NewSafeDeleter(fsutil.MacBackend{}, cfg.HomeDir, fsutil.DefaultHistoryPath(cfg.HomeDir))
+	}
+	if len(cfg.AppConfig.AppDirs) == 0 && cfg.AppConfig.HomeDir == "" {
+		cfg.AppConfig = apps.DefaultConfig(cfg.HomeDir)
+	}
+
+	sp := spinner.New()
+	sp.Spinner = spinner.Dot
+	sp.Style = lipgloss.NewStyle().Foreground(colorPrimary)
+
+	return Model{
+		cfg:          cfg,
+		activeTab:    cfg.InitialTab,
+		modal:        NewConfirmModal(),
+		spinner:      sp,
+		explorer:     newExplorerModel(cfg.UseApparent),
+		caches:       newCachesModel(),
+		large:        newLargeModel(cfg.UseApparent),
+		dupes:        newDupesModel(),
+		apps:         newAppsModel(),
+		scanTracker:  &scanProgressTracker{},
+		dupesTracker: &dupesProgressTracker{},
+		cancels:      make(map[string]context.CancelFunc),
+		gens:         make(map[string]int),
+	}
+}
+
+// Run starts the interactive Bubble Tea program on the alternate screen.
+func Run(cfg Config) error {
+	m := NewModel(cfg)
+	p := tea.NewProgram(m, tea.WithAltScreen())
+	_, err := p.Run()
+	return err
+}
+
+// Init starts initial volume lookup and initial tab scan.
+func (m Model) Init() tea.Cmd {
+	cmds := []tea.Cmd{
+		m.spinner.Tick,
+		fetchVolumeCmd(m.cfg.VolumePath),
+	}
+	if !m.cfg.DisableAutoScan {
+		if cmd := m.ensureTabLoaded(m.activeTab); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+// Update handles terminal resize, input keys, scan results, and modal confirmation.
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width = msg.Width
+		m.height = msg.Height
+		return m, nil
+
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spinner, cmd = m.spinner.Update(msg)
+		return m, cmd
+
+	case scanTickMsg:
+		if m.explorer.scanning {
+			m.explorer.progress = m.scanTracker.Get()
+		}
+		if m.dupes.scanning {
+			m.dupes.progress = m.dupesTracker.Get()
+		}
+		if m.anyScanning() {
+			return m, scanProgressTickCmd()
+		}
+		return m, nil
+
+	case volumeInfoMsg:
+		if msg.Err == nil {
+			m.volume = msg.Stats
+			m.hasVolume = true
+		}
+		return m, nil
+
+	case explorerScanDoneMsg:
+		if msg.Gen != m.gens["explorer"] {
+			return m, nil
+		}
+		if msg.Err != nil {
+			m.explorer.scanning = false
+			m.explorer.scanErr = msg.Err.Error()
+			return m, nil
+		}
+		m.explorer.setTree(msg.Result)
+		if msg.Result != nil && msg.Result.Root != nil {
+			m.sharedTree = msg.Result.Root
+			if msg.Result.PermissionErrors > 0 {
+				m.setToast(fmt.Sprintf("Skipped %d restricted folders. Grant Full Disk Access if needed.", msg.Result.PermissionErrors), false)
+			}
+		}
+		return m, nil
+
+	case cachesScanDoneMsg:
+		if msg.Gen != m.gens["caches"] {
+			return m, nil
+		}
+		m.caches.setTargets(msg.Targets, msg.Err)
+		return m, nil
+
+	case largeScanDoneMsg:
+		if msg.Gen != m.gens["large"] {
+			return m, nil
+		}
+		m.large.scanning = false
+		if msg.Err != nil {
+			m.large.scanErr = msg.Err.Error()
+			return m, nil
+		}
+		if msg.Result != nil && msg.Result.Root != nil {
+			m.sharedTree = msg.Result.Root
+			if m.explorer.root == nil {
+				m.explorer.setTree(msg.Result)
+			}
+			m.large.rebuildFromTree(m.sharedTree)
+		}
+		return m, nil
+
+	case dupesScanDoneMsg:
+		if msg.Gen != m.gens["dupes"] {
+			return m, nil
+		}
+		m.dupes.setResult(msg.Result, msg.Err)
+		return m, nil
+
+	case appsScanDoneMsg:
+		if msg.Gen != m.gens["apps"] {
+			return m, nil
+		}
+		m.apps.setResult(msg.Result, msg.Err)
+		return m, nil
+
+	case deleteDoneMsg:
+		return m, m.handleDeleteDone(msg)
+
+	case revealDoneMsg:
+		if msg.Err != nil {
+			m.setToast("Open in Finder failed: "+msg.Err.Error(), true)
+		} else {
+			m.setToast("Revealed in Finder: "+filepath.Base(msg.Path), false)
+		}
+		return m, nil
+
+	case tea.KeyMsg:
+		if msg.String() == "ctrl+c" {
+			m.cancelAll()
+			return m, tea.Quit
+		}
+
+		if m.modal.Active {
+			confirmed, canceled, cmd := m.modal.Update(msg)
+			if confirmed {
+				mode := m.modal.Mode
+				tag := m.modal.ActionTag
+				items := append([]DeleteTarget(nil), m.modal.Items...)
+				m.modal.Close()
+				return m, m.executeDeleteCmd(tag, mode, items)
+			}
+			if canceled {
+				m.setToast("Action canceled.", false)
+			}
+			return m, cmd
+		}
+
+		if m.showHelp {
+			if msg.String() == "?" || msg.String() == "esc" || msg.String() == "q" {
+				m.showHelp = false
+			}
+			return m, nil
+		}
+
+		if m.activeTab == TabExplorer && m.explorer.isTextInputFocused() {
+			cmd := m.explorer.update(msg, m.bodyHeight(), &m)
+			return m, cmd
+		}
+
+		switch msg.String() {
+		case "q":
+			m.cancelAll()
+			return m, tea.Quit
+		case "?":
+			m.showHelp = true
+			return m, nil
+		case "1":
+			return m, m.switchTab(TabExplorer)
+		case "2":
+			return m, m.switchTab(TabCaches)
+		case "3":
+			return m, m.switchTab(TabLarge)
+		case "4":
+			return m, m.switchTab(TabDupes)
+		case "5":
+			return m, m.switchTab(TabApps)
+		case "tab":
+			return m, m.switchTab((m.activeTab + 1) % 5)
+		case "shift+tab":
+			return m, m.switchTab((m.activeTab + 4) % 5)
+		}
+
+		var cmd tea.Cmd
+		switch m.activeTab {
+		case TabExplorer:
+			cmd = m.explorer.update(msg, m.bodyHeight(), &m)
+		case TabCaches:
+			cmd = m.caches.update(msg, m.bodyHeight(), &m)
+		case TabLarge:
+			cmd = m.large.update(msg, m.bodyHeight(), &m)
+		case TabDupes:
+			cmd = m.dupes.update(msg, m.bodyHeight(), &m)
+		case TabApps:
+			cmd = m.apps.update(msg, m.bodyHeight(), &m)
+		}
+		return m, cmd
+	}
+
+	return m, nil
+}
+
+// View renders the header, active tab body, footer, and optional modal overlays.
+func (m Model) View() string {
+	w := m.width
+	h := m.height
+	if w <= 0 {
+		w = 100
+	}
+	if h <= 0 {
+		h = 30
+	}
+
+	if m.modal.Active {
+		return m.modal.View(w, h)
+	}
+	if m.showHelp {
+		return RenderHelpOverlay(w, h)
+	}
+
+	header := m.renderHeader(w)
+	footer := m.renderFooter(w)
+	bodyH := h - lipgloss.Height(header) - lipgloss.Height(footer)
+	if bodyH < 6 {
+		bodyH = 6
+	}
+
+	var body string
+	switch m.activeTab {
+	case TabExplorer:
+		body = m.explorer.view(w, bodyH, m.spinner)
+	case TabCaches:
+		body = m.caches.view(w, bodyH, m.spinner)
+	case TabLarge:
+		body = m.large.view(w, bodyH, m.spinner)
+	case TabDupes:
+		body = m.dupes.view(w, bodyH, m.spinner)
+	case TabApps:
+		body = m.apps.view(w, bodyH, m.spinner)
+	}
+
+	return header + "\n" + body + "\n" + footer
+}
+
+func (m *Model) bodyHeight() int {
+	h := m.height
+	if h <= 0 {
+		h = 30
+	}
+	bh := h - 4
+	if bh < 6 {
+		bh = 6
+	}
+	return bh
+}
+
+func (m *Model) renderHeader(width int) string {
+	volText := ""
+	if m.hasVolume && m.volume.TotalBytes > 0 {
+		ratio := float64(m.volume.UsedBytes) / float64(m.volume.TotalBytes)
+		volText = fmt.Sprintf(
+			"Volume %s: %s %s / %s (%s free)",
+			m.volume.MountPath,
+			RenderBar(ratio, 12),
+			format.FormatBytes(int64(m.volume.UsedBytes)),
+			format.FormatBytes(int64(m.volume.TotalBytes)),
+			format.FormatBytes(int64(m.volume.AvailBytes)),
+		)
+	}
+
+	top := joinLeftRight(titleStyle.Render("macdisk"), mutedStyle.Render(volText), width)
+
+	tabs := make([]string, 0, 5)
+	for i := TabExplorer; i <= TabApps; i++ {
+		label := fmt.Sprintf("[%d] %s", int(i)+1, i.String())
+		if i == m.activeTab {
+			tabs = append(tabs, activeTabStyle.Render(label))
+		} else {
+			tabs = append(tabs, inactiveTabStyle.Render(label))
+		}
+	}
+	tabLine := strings.Join(tabs, " ")
+	return top + "\n" + tabLine
+}
+
+func (m *Model) renderFooter(width int) string {
+	var hints string
+	switch m.activeTab {
+	case TabExplorer:
+		hints = "Enter/l: open | Backspace/h: up | Space: select | /: filter | s: sort | a: size | m: layout | d: Trash | D: Permanent | ?: help"
+	case TabCaches:
+		hints = "Space: select | S: select SAFE | Enter: inspect | d: Trash | D: Permanent | r: rescan | ?: help"
+	case TabLarge:
+		hints = "[/]: min size | t: min age | s: sort | a: size | Space: select | o: Finder | d: Trash | D: Permanent | ?: help"
+	case TabDupes:
+		hints = "↑/↓: move | h/l: switch pane | Space: mark | k: keep oldest | K: keep newest | [/]: min size | d: Trash | D: Permanent | ?: help"
+	case TabApps:
+		hints = "v: apps/orphans | Enter/l: artifacts | Space: toggle | c: data only | d: Trash | D: Permanent | r: rescan | ?: help"
+	}
+
+	if m.toast != "" && time.Now().Before(m.toastUntil) {
+		style := toastSuccessStyle
+		if m.toastIsErr {
+			style = toastErrorStyle
+		}
+		toastMsg := style.Render(format.TruncateEnd(m.toast, width))
+		return toastMsg + "\n" + footerBarStyle.Render(format.TruncateEnd(hints, width))
+	}
+
+	return footerBarStyle.Render(format.TruncateEnd(hints, width))
+}
+
+func (m *Model) setToast(msg string, isErr bool) {
+	m.toast = msg
+	m.toastIsErr = isErr
+	m.toastUntil = time.Now().Add(6 * time.Second)
+}
+
+func (m *Model) openDeleteModal(mode fsutil.DeleteMode, tag, title, warning string, targets []DeleteTarget) {
+	if mode == fsutil.ModePermanent {
+		m.modal.OpenPermanent(tag, title, warning, targets)
+	} else {
+		m.modal.OpenTrash(tag, title, targets)
+	}
+}
+
+func (m *Model) switchTab(tab Tab) tea.Cmd {
+	m.activeTab = tab
+	if m.cfg.DisableAutoScan {
+		return nil
+	}
+	return m.ensureTabLoaded(tab)
+}
+
+func (m *Model) ensureTabLoaded(tab Tab) tea.Cmd {
+	switch tab {
+	case TabExplorer:
+		if m.explorer.root == nil && !m.explorer.scanning {
+			return m.startExplorerScan()
+		}
+	case TabCaches:
+		if !m.caches.loaded && !m.caches.scanning {
+			return m.startCachesScan()
+		}
+	case TabLarge:
+		if m.sharedTree != nil {
+			m.large.rebuildFromTree(m.sharedTree)
+			return nil
+		}
+		if !m.large.loaded && !m.large.scanning {
+			return m.startLargeScan()
+		}
+	case TabDupes:
+		if !m.dupes.loaded && !m.dupes.scanning {
+			return m.startDupesScan()
+		}
+	case TabApps:
+		if !m.apps.loaded && !m.apps.scanning {
+			return m.startAppsScan()
+		}
+	}
+	return nil
+}
+
+func (m *Model) nextContext(key string) (context.Context, int) {
+	if cancel, ok := m.cancels[key]; ok {
+		cancel()
+	}
+	m.gens[key]++
+	gen := m.gens[key]
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancels[key] = cancel
+	return ctx, gen
+}
+
+func (m *Model) cancelAll() {
+	for _, cancel := range m.cancels {
+		cancel()
+	}
+}
+
+func (m *Model) anyScanning() bool {
+	return m.explorer.scanning || m.caches.scanning || m.large.scanning || m.dupes.scanning || m.apps.scanning
+}
+
+func (m *Model) startExplorerScan() tea.Cmd {
+	ctx, gen := m.nextContext("explorer")
+	m.explorer.scanning = true
+	m.explorer.scanErr = ""
+	tracker := m.scanTracker
+	rootPath := m.cfg.RootPath
+	oneFS := m.cfg.OneFileSystem
+
+	cmd := func() tea.Msg {
+		res, err := scanner.Scan(ctx, rootPath, scanner.ScanOptions{
+			OneFileSystem: oneFS,
+			ProgressFn: func(p scanner.Progress) {
+				tracker.Set(p)
+			},
+		})
+		return explorerScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+	return tea.Batch(cmd, scanProgressTickCmd())
+}
+
+func (m *Model) startCachesScan() tea.Cmd {
+	ctx, gen := m.nextContext("caches")
+	m.caches.scanning = true
+	m.caches.scanErr = ""
+	home := m.cfg.HomeDir
+	return func() tea.Msg {
+		targets, err := caches.Scan(ctx, home)
+		return cachesScanDoneMsg{Targets: targets, Err: err, Gen: gen}
+	}
+}
+
+func (m *Model) startLargeScan() tea.Cmd {
+	ctx, gen := m.nextContext("large")
+	m.large.scanning = true
+	m.large.scanErr = ""
+	rootPath := m.cfg.RootPath
+	oneFS := m.cfg.OneFileSystem
+	return func() tea.Msg {
+		res, err := scanner.Scan(ctx, rootPath, scanner.ScanOptions{OneFileSystem: oneFS})
+		return largeScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+}
+
+func (m *Model) startDupesScan() tea.Cmd {
+	ctx, gen := m.nextContext("dupes")
+	m.dupes.scanning = true
+	m.dupes.scanErr = ""
+	minSize := dupesSizeThresholds[m.dupes.sizeIdx]
+	tracker := m.dupesTracker
+	tree := m.sharedTree
+	rootPath := m.cfg.RootPath
+
+	cmd := func() tea.Msg {
+		opts := dupes.Options{
+			MinSize: minSize,
+			ProgressFn: func(p dupes.Progress) {
+				tracker.Set(p)
+			},
+		}
+		var res *dupes.Result
+		var err error
+		if tree != nil {
+			res, err = dupes.FindFromTree(ctx, tree, opts)
+		} else {
+			res, err = dupes.Find(ctx, rootPath, opts)
+		}
+		return dupesScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+	return tea.Batch(cmd, scanProgressTickCmd())
+}
+
+func (m *Model) startAppsScan() tea.Cmd {
+	ctx, gen := m.nextContext("apps")
+	m.apps.scanning = true
+	m.apps.scanErr = ""
+	cfg := m.cfg.AppConfig
+	return func() tea.Msg {
+		res, err := apps.Scan(ctx, cfg)
+		return appsScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+}
+
+func (m *Model) executeDeleteCmd(tag string, mode fsutil.DeleteMode, items []DeleteTarget) tea.Cmd {
+	deleter := m.cfg.Deleter
+	return func() tea.Msg {
+		var succeeded []DeleteTarget
+		var failed int
+		var freed int64
+		var lastErr string
+
+		for _, it := range items {
+			rec, err := deleter.Delete(context.Background(), it.Path, mode, false)
+			if err != nil {
+				failed++
+				lastErr = err.Error()
+				continue
+			}
+			freed += rec.Bytes
+			succeeded = append(succeeded, it)
+		}
+
+		return deleteDoneMsg{
+			ActionTag:  tag,
+			Mode:       mode,
+			Succeeded:  succeeded,
+			Failed:     failed,
+			FreedBytes: freed,
+			ErrMsg:     lastErr,
+		}
+	}
+}
+
+func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
+	switch msg.ActionTag {
+	case "explorer":
+		m.explorer.applyDelete(msg.Succeeded)
+	case "large":
+		m.large.applyDelete(msg.Succeeded)
+		for _, s := range msg.Succeeded {
+			removeNodeByPath(m.sharedTree, s.Path)
+		}
+		m.explorer.rebuildVisible()
+	case "dupes":
+		m.dupes.applyDelete(msg.Succeeded)
+		for _, s := range msg.Succeeded {
+			removeNodeByPath(m.sharedTree, s.Path)
+		}
+		m.explorer.rebuildVisible()
+	case "apps":
+		m.apps.applyDelete(msg.Succeeded)
+	}
+
+	actionVerb := "Moved"
+	suffix := "to Trash"
+	if msg.Mode == fsutil.ModePermanent {
+		actionVerb = "Deleted"
+		suffix = "permanently"
+	}
+
+	if msg.Failed > 0 && len(msg.Succeeded) == 0 {
+		m.setToast("Delete failed: "+msg.ErrMsg, true)
+	} else if msg.Failed > 0 {
+		m.setToast(fmt.Sprintf("%s %d items (%s) %s. Failed: %d (%s)", actionVerb, len(msg.Succeeded), format.FormatBytes(msg.FreedBytes), suffix, msg.Failed, msg.ErrMsg), true)
+	} else {
+		m.setToast(fmt.Sprintf("%s %d items (%s) %s.", actionVerb, len(msg.Succeeded), format.FormatBytes(msg.FreedBytes), suffix), false)
+	}
+
+	cmds := []tea.Cmd{fetchVolumeCmd(m.cfg.VolumePath)}
+	if msg.ActionTag == "caches" || msg.ActionTag == "caches-children" {
+		if !m.cfg.DisableAutoScan {
+			cmds = append(cmds, m.startCachesScan())
+		}
+	}
+	return tea.Batch(cmds...)
+}
+
+func removeNodeByPath(root *scanner.Node, targetPath string) bool {
+	if root == nil {
+		return false
+	}
+	for _, c := range root.Children {
+		if c.Path == targetPath {
+			return root.RemoveChild(c)
+		}
+		if c.IsDir && strings.HasPrefix(targetPath, c.Path+"/") {
+			if removeNodeByPath(c, targetPath) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func fetchVolumeCmd(path string) tea.Cmd {
+	return func() tea.Msg {
+		stats, err := fsutil.VolumeInfo(path)
+		return volumeInfoMsg{Stats: stats, Err: err}
+	}
+}
+
+func revealInFinderCmd(path string) tea.Cmd {
+	return func() tea.Msg {
+		err := exec.Command("open", "-R", path).Run()
+		return revealDoneMsg{Path: path, Err: err}
+	}
+}
+
+func scanProgressTickCmd() tea.Cmd {
+	return tea.Tick(120*time.Millisecond, func(time.Time) tea.Msg {
+		return scanTickMsg{}
+	})
+}
+
+func joinLeftRight(left, right string, width int) string {
+	lw := lipgloss.Width(left)
+	rw := lipgloss.Width(right)
+	gap := width - lw - rw
+	if gap < 1 {
+		gap = 1
+	}
+	return left + strings.Repeat(" ", gap) + right
+}
+
+func padRightWidth(s string, width int) string {
+	w := lipgloss.Width(s)
+	if w >= width {
+		return s
+	}
+	return s + strings.Repeat(" ", width-w)
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
+}

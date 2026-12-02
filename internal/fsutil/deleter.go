@@ -1,0 +1,375 @@
+package fsutil
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+// DeleteMode selects how SafeDeleter removes a target path.
+type DeleteMode string
+
+const (
+	ModeTrash     DeleteMode = "trash"
+	ModePermanent DeleteMode = "permanent"
+)
+
+// DeleteRecord stores one removal attempt in the audit log.
+type DeleteRecord struct {
+	Timestamp time.Time  `json:"timestamp"`
+	Path      string     `json:"path"`
+	Mode      DeleteMode `json:"mode"`
+	Bytes     int64      `json:"bytes"`
+	DryRun    bool       `json:"dry_run"`
+	Error     string     `json:"error,omitempty"`
+}
+
+// Backend executes trash and permanent delete operations.
+type Backend interface {
+	Trash(ctx context.Context, path string) error
+	PermanentDelete(ctx context.Context, path string) error
+}
+
+// MacBackend runs native macOS trash and filesystem removal commands.
+type MacBackend struct{}
+
+// Trash moves path to the macOS Trash folder.
+func (MacBackend) Trash(ctx context.Context, path string) error {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+
+	if _, statErr := os.Stat("/usr/bin/trash"); statErr == nil {
+		// Pass -s so /usr/bin/trash returns a non-zero exit code on failure.
+		// Do not pass "--" because /usr/bin/trash treats "--" as a filename.
+		cmd := exec.CommandContext(ctx, "/usr/bin/trash", "-s", absPath)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				return fmt.Errorf("move to trash failed for %s: %w", absPath, err)
+			}
+			return fmt.Errorf("move to trash failed for %s: %s", absPath, msg)
+		}
+		return nil
+	}
+
+	script := "on run argv\ntell application \"Finder\" to delete POSIX file (item 1 of argv)\nend run"
+	cmd := exec.CommandContext(ctx, "osascript", "-e", script, absPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			return fmt.Errorf("osascript trash failed for %s: %w", absPath, err)
+		}
+		return fmt.Errorf("osascript trash failed for %s: %s", absPath, msg)
+	}
+	return nil
+}
+
+// PermanentDelete removes path and all children permanently.
+func (MacBackend) PermanentDelete(ctx context.Context, path string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := os.RemoveAll(path)
+	if err == nil {
+		return nil
+	}
+	if !os.IsPermission(err) {
+		return err
+	}
+	makeTreeWritable(path)
+	return os.RemoveAll(path)
+}
+
+func makeTreeWritable(path string) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return
+	}
+	if info.IsDir() {
+		_ = os.Chmod(path, info.Mode().Perm()|0o700)
+		entries, readErr := os.ReadDir(path)
+		if readErr != nil {
+			return
+		}
+		for _, entry := range entries {
+			makeTreeWritable(filepath.Join(path, entry.Name()))
+		}
+		return
+	}
+	_ = os.Chmod(path, info.Mode().Perm()|0o600)
+}
+
+// SafeDeleter validates targets against protected paths before deletion.
+type SafeDeleter struct {
+	Backend     Backend
+	HomeDir     string
+	HistoryPath string
+	mu          sync.Mutex
+}
+
+// DefaultHistoryPath returns the default JSONL audit log path under homeDir.
+func DefaultHistoryPath(homeDir string) string {
+	if homeDir == "" {
+		return ""
+	}
+	return filepath.Join(homeDir, ".local", "state", "macdisk", "history.jsonl")
+}
+
+// NewSafeDeleter constructs a SafeDeleter with default MacBackend when backend is nil.
+func NewSafeDeleter(backend Backend, homeDir, historyPath string) *SafeDeleter {
+	if backend == nil {
+		backend = MacBackend{}
+	}
+	return &SafeDeleter{
+		Backend:     backend,
+		HomeDir:     homeDir,
+		HistoryPath: historyPath,
+	}
+}
+
+// ValidateTarget checks path safety and returns the cleaned absolute path.
+func (d *SafeDeleter) ValidateTarget(path string, mode DeleteMode) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("target path is empty")
+	}
+	if strings.ContainsRune(path, '\x00') {
+		return "", errors.New("target path contains null byte")
+	}
+	if mode != ModeTrash && mode != ModePermanent {
+		return "", fmt.Errorf("invalid delete mode %q", mode)
+	}
+
+	absPath, err := filepath.Abs(filepath.Clean(path))
+	if err != nil {
+		return "", fmt.Errorf("resolve path %q failed: %w", path, err)
+	}
+
+	candidates := []string{absPath}
+	parent := filepath.Dir(absPath)
+	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+		var resolvedTarget string
+		if absPath == "/" {
+			resolvedTarget = "/"
+		} else {
+			resolvedTarget = filepath.Join(resolvedParent, filepath.Base(absPath))
+		}
+		if resolvedTarget != absPath {
+			candidates = append(candidates, resolvedTarget)
+		}
+	}
+
+	exactProtected, prefixProtected, trashRoots := d.protectedSets()
+
+	for _, cand := range candidates {
+		if _, blocked := exactProtected[cand]; blocked {
+			return "", fmt.Errorf("target path %s is protected", cand)
+		}
+		for _, prefix := range prefixProtected {
+			if cand == prefix || strings.HasPrefix(cand, prefix+"/") {
+				return "", fmt.Errorf("target path %s is inside protected directory %s", cand, prefix)
+			}
+		}
+		if mode == ModeTrash {
+			for _, trashRoot := range trashRoots {
+				if cand == trashRoot || strings.HasPrefix(cand, trashRoot+"/") {
+					return "", fmt.Errorf("items in Trash require permanent delete: %s", cand)
+				}
+			}
+		}
+	}
+
+	return absPath, nil
+}
+
+func (d *SafeDeleter) protectedSets() (map[string]struct{}, []string, []string) {
+	exact := map[string]struct{}{
+		"/":                     {},
+		"/System":               {},
+		"/System/Volumes":       {},
+		"/System/Volumes/Data":  {},
+		"/System/Applications":  {},
+		"/Applications":         {},
+		"/Library":              {},
+		"/Users":                {},
+		"/usr":                  {},
+		"/bin":                  {},
+		"/sbin":                 {},
+		"/etc":                  {},
+		"/var":                  {},
+		"/private":              {},
+		"/private/var":          {},
+		"/private/etc":          {},
+		"/opt":                  {},
+		"/dev":                  {},
+		"/Volumes":              {},
+	}
+
+	var trashRoots []string
+	for _, home := range d.homeVariants() {
+		homeExact := []string{
+			home,
+			filepath.Join(home, "Library"),
+			filepath.Join(home, "Desktop"),
+			filepath.Join(home, "Documents"),
+			filepath.Join(home, "Downloads"),
+			filepath.Join(home, "Pictures"),
+			filepath.Join(home, "Movies"),
+			filepath.Join(home, "Music"),
+			filepath.Join(home, ".Trash"),
+		}
+		for _, p := range homeExact {
+			exact[p] = struct{}{}
+		}
+		trashRoots = append(trashRoots, filepath.Join(home, ".Trash"))
+	}
+
+	prefixes := []string{
+		"/System",
+		"/usr",
+		"/bin",
+		"/sbin",
+		"/dev",
+	}
+
+	return exact, prefixes, trashRoots
+}
+
+func (d *SafeDeleter) homeVariants() []string {
+	if d.HomeDir == "" {
+		return nil
+	}
+	cleanHome := filepath.Clean(d.HomeDir)
+	variants := []string{cleanHome}
+	if resolved, err := filepath.EvalSymlinks(cleanHome); err == nil && resolved != cleanHome {
+		variants = append(variants, resolved)
+	}
+	return variants
+}
+
+// Delete validates path, executes or simulates removal, and records the result.
+func (d *SafeDeleter) Delete(ctx context.Context, path string, mode DeleteMode, dryRun bool) (DeleteRecord, error) {
+	rec := DeleteRecord{
+		Timestamp: time.Now().UTC(),
+		Path:      path,
+		Mode:      mode,
+		DryRun:    dryRun,
+	}
+
+	validPath, err := d.ValidateTarget(path, mode)
+	if err != nil {
+		rec.Error = err.Error()
+		d.appendHistory(rec)
+		return rec, err
+	}
+	rec.Path = validPath
+
+	size, sizeErr := MeasurePathSize(validPath)
+	if sizeErr != nil {
+		rec.Error = sizeErr.Error()
+		d.appendHistory(rec)
+		return rec, sizeErr
+	}
+	rec.Bytes = size
+
+	if dryRun {
+		d.appendHistory(rec)
+		return rec, nil
+	}
+
+	backend := d.Backend
+	if backend == nil {
+		backend = MacBackend{}
+	}
+
+	switch mode {
+	case ModeTrash:
+		err = backend.Trash(ctx, validPath)
+	case ModePermanent:
+		err = backend.PermanentDelete(ctx, validPath)
+	default:
+		err = fmt.Errorf("invalid delete mode %q", mode)
+	}
+	if err != nil {
+		rec.Error = err.Error()
+		d.appendHistory(rec)
+		return rec, err
+	}
+
+	d.appendHistory(rec)
+	return rec, nil
+}
+
+// MeasurePathSize returns total allocated bytes for path without following symlinks.
+func MeasurePathSize(path string) (int64, error) {
+	meta, err := Lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !meta.IsDir {
+		return meta.AllocatedBytes, nil
+	}
+
+	var total int64
+	_ = filepath.WalkDir(path, func(p string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return nil
+		}
+		if entry.Type()&os.ModeSymlink != 0 {
+			m, lerr := Lstat(p)
+			if lerr == nil {
+				total += m.AllocatedBytes
+			}
+			return nil
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		m, lerr := Lstat(p)
+		if lerr == nil {
+			total += m.AllocatedBytes
+		}
+		return nil
+	})
+	return total, nil
+}
+
+func (d *SafeDeleter) appendHistory(rec DeleteRecord) {
+	if d.HistoryPath == "" {
+		return
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if err := os.MkdirAll(filepath.Dir(d.HistoryPath), 0o700); err != nil {
+		return
+	}
+	f, err := os.OpenFile(d.HistoryPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(append(line, '\n'))
+}
