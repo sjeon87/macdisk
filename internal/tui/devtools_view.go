@@ -300,7 +300,7 @@ func (d *devtoolsModel) update(msg tea.KeyMsg, app *Model) tea.Cmd {
 		d.queue = q
 		d.phase = devPhaseConfirm
 	case "r":
-		return app.refreshDevtools()
+		return app.withVolumeRefresh(app.refreshDevtools())
 	}
 	d.clampCursor()
 	return nil

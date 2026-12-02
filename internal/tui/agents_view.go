@@ -462,7 +462,7 @@ func (a *agentsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd
 		}
 		app.openDeleteModal(fsutil.ModePermanent, "agents", "Delete AI Agent Items Permanently", "Permanent delete removes session or cache files without using Trash.", targets)
 	case "r":
-		return app.startAgentsScan()
+		return app.withVolumeRefresh(app.startAgentsScan())
 	}
 
 	agentRows := maxInt(1, bodyHeight-4)

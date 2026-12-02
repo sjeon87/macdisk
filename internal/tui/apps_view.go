@@ -320,7 +320,7 @@ func (a *appsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
 			app.openDeleteModal(fsutil.ModePermanent, "apps", "Delete App Items Permanently", "Permanent delete removes app files without using Trash.", targets)
 		}
 	case "r":
-		return app.startAppsScan()
+		return app.withVolumeRefresh(app.startAppsScan())
 	}
 
 	listRows := maxInt(1, bodyHeight-4)

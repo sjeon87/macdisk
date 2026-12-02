@@ -143,7 +143,7 @@ func (c *cachesModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd
 		}
 		return app.openDevtools(focus)
 	case "r":
-		return app.startCachesScan()
+		return app.withVolumeRefresh(app.startCachesScan())
 	}
 
 	detailH := 6
@@ -197,7 +197,7 @@ func (c *cachesModel) updateChildren(msg tea.KeyMsg, bodyHeight int, app *Model)
 			app.openDeleteModal(fsutil.ModePermanent, "caches-children", "Delete Cache Entries Permanently", "Permanent delete removes cache entries without using Trash.", items)
 		}
 	case "r":
-		return app.startCachesScan()
+		return app.withVolumeRefresh(app.startCachesScan())
 	}
 
 	listRows := maxInt(1, bodyHeight-3)

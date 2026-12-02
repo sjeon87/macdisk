@@ -1062,6 +1062,15 @@ func removeNodeByPath(root *scanner.Node, targetPath string) bool {
 	return false
 }
 
+// withVolumeRefresh batches a volume space lookup with cmd.
+func (m *Model) withVolumeRefresh(cmd tea.Cmd) tea.Cmd {
+	volCmd := fetchVolumeCmd(m.cfg.VolumePath)
+	if cmd == nil {
+		return volCmd
+	}
+	return tea.Batch(cmd, volCmd)
+}
+
 func fetchVolumeCmd(path string) tea.Cmd {
 	return func() tea.Msg {
 		stats, err := fsutil.VolumeInfo(path)

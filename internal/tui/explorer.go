@@ -255,7 +255,7 @@ func (e *explorerModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.C
 			app.openDeleteModal(fsutil.ModePermanent, "explorer", "Delete Items Permanently", "Permanent delete removes files without using Trash.", targets)
 		}
 	case "r":
-		return app.startExplorerScan()
+		return app.withVolumeRefresh(app.startExplorerScan())
 	}
 
 	e.clampScroll(maxInt(1, bodyHeight-4))

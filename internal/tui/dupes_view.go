@@ -247,7 +247,7 @@ func (d *dupesModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd 
 		}
 		app.openDeleteModal(fsutil.ModePermanent, "dupes", "Delete Duplicate Copies Permanently", "Permanent delete removes duplicate copies without using Trash.", targets)
 	case "r":
-		return app.startDupesScan()
+		return app.withVolumeRefresh(app.startDupesScan())
 	}
 
 	groupRows := maxInt(1, bodyHeight-4)

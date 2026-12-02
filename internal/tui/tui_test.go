@@ -489,3 +489,74 @@ func TestTUIAgentsActiveSessionProtected(t *testing.T) {
 		t.Fatalf("expected [ACTIVE] badge in Agents view")
 	}
 }
+
+func findVolumeInfoMsg(cmd tea.Cmd) (volumeInfoMsg, bool) {
+	if cmd == nil {
+		return volumeInfoMsg{}, false
+	}
+	switch msg := cmd().(type) {
+	case volumeInfoMsg:
+		return msg, true
+	case tea.BatchMsg:
+		for _, c := range msg {
+			if v, ok := findVolumeInfoMsg(c); ok {
+				return v, true
+			}
+		}
+	}
+	return volumeInfoMsg{}, false
+}
+
+func TestTUIManualRescanUpdatesVolume(t *testing.T) {
+	m, _, work := buildTestModel(t)
+	defer m.cancelAll()
+
+	// Set up a Caches target with a child so the child view can also be tested.
+	m.caches.setTargets([]caches.CacheTarget{{
+		ID:        "homebrew",
+		Name:      "Homebrew Cache",
+		Path:      filepath.Join(work, "hb"),
+		Exists:    true,
+		SizeBytes: 1024,
+		Children:  []caches.CacheChild{{Name: "pkg.tgz", Path: filepath.Join(work, "hb", "pkg.tgz"), SizeBytes: 1024}},
+	}}, nil)
+
+	for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents, TabDevTools} {
+		m.activeTab = tab
+		m.hasVolume = false
+		m.volume = fsutil.VolumeStats{}
+
+		next, cmd := m.Update(keyRune('r'))
+		m = next.(Model)
+		vmsg, ok := findVolumeInfoMsg(cmd)
+		if !ok || vmsg.Err != nil || vmsg.Stats.TotalBytes == 0 {
+			t.Fatalf("tab %s manual rescan did not fetch volume info: ok=%t msg=%+v", tab, ok, vmsg)
+		}
+		next, _ = m.Update(vmsg)
+		m = next.(Model)
+		if !m.hasVolume || m.volume.TotalBytes == 0 {
+			t.Fatalf("tab %s did not store updated volume stats", tab)
+		}
+	}
+
+	// Caches child view manual rescan also updates volume info.
+	m.activeTab = TabCaches
+	m.caches.inChildren = true
+	m.caches.inspectIdx = 0
+	m.hasVolume = false
+	next, cmd := m.Update(keyRune('r'))
+	m = next.(Model)
+	if vmsg, ok := findVolumeInfoMsg(cmd); !ok || vmsg.Err != nil {
+		t.Fatalf("caches child view rescan did not fetch volume info: ok=%t msg=%+v", ok, vmsg)
+	}
+
+	// Typing 'r' while Explorer filter input is focused must not trigger a rescan.
+	m.activeTab = TabExplorer
+	next, _ = m.Update(keyRune('/'))
+	m = next.(Model)
+	next, cmd = m.Update(keyRune('r'))
+	m = next.(Model)
+	if _, ok := findVolumeInfoMsg(cmd); ok {
+		t.Fatalf("typing r in explorer filter input should not trigger volume refresh")
+	}
+}

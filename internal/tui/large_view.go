@@ -203,7 +203,7 @@ func (l *largeModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd 
 			app.openDeleteModal(fsutil.ModePermanent, "large", "Delete Large Files Permanently", "Permanent delete removes files without using Trash.", targets)
 		}
 	case "r":
-		return app.startLargeScan()
+		return app.withVolumeRefresh(app.startLargeScan())
 	}
 
 	l.clampScroll(maxInt(1, bodyHeight-4))
