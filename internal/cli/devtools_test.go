@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/jeon/macdisk/internal/devtools"
+	"github.com/jeon/macdisk/internal/fsutil"
 )
 
 func writeFakeTool(t *testing.T, dir, name, body string) {
@@ -41,7 +42,7 @@ echo "Removed 1 package"`)
 	writeFakeTool(t, bin, "docker", `echo "docker $*" >> "`+marker+`"`)
 
 	resolver := devtools.Resolver{HomeDir: home, PathEnv: bin + ":/bin", ExtraDirs: []string{}}
-	deps := AppDeps{HomeDir: home, DevResolver: &resolver}
+	deps := AppDeps{HomeDir: home, DevResolver: &resolver, ActiveCheck: fsutil.NoopActiveChecker{}}
 
 	// List as JSON.
 	out, err := runCLICommand(t, deps, "devtools", "--json", "--installed")
@@ -136,5 +137,37 @@ echo "Removed 1 package"`)
 	// --json requires --yes or --dry-run.
 	if _, err := runCLICommand(t, deps, "devtools", "run", "brew-cleanup", "--json"); err == nil {
 		t.Fatalf("--json without --yes must fail")
+	}
+}
+
+func TestCLIDevtoolsActiveGuardAndAllowActive(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	bin := filepath.Join(root, "bin")
+	marker := filepath.Join(root, "calls.log")
+	writeFakeTool(t, bin, "brew", `echo "brew $*" >> "`+marker+`"`)
+
+	resolver := devtools.Resolver{HomeDir: home, PathEnv: bin + ":/bin", ExtraDirs: []string{}}
+	checker := cliMockActiveChecker{procs: map[string]bool{"brew": true}}
+	deps := AppDeps{HomeDir: home, DevResolver: &resolver, ActiveCheck: checker}
+
+	out, err := runCLICommand(t, deps, "devtools", "run", "brew-cleanup", "--yes")
+	if err != nil {
+		t.Fatalf("devtools run with active brew failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "SKIP") || !strings.Contains(out, "1 skipped") {
+		t.Fatalf("expected SKIP summary in output: %q", out)
+	}
+	if _, statErr := os.Stat(marker); !os.IsNotExist(statErr) {
+		t.Fatalf("brew ran despite active process guard")
+	}
+
+	outAllow, err := runCLICommand(t, deps, "devtools", "run", "brew-cleanup", "--yes", "--allow-active")
+	if err != nil {
+		t.Fatalf("devtools run --allow-active failed: %v\n%s", err, outAllow)
+	}
+	calls, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(calls)) != "brew cleanup" {
+		t.Fatalf("brew did not run under --allow-active: %q, %v", calls, err)
 	}
 }

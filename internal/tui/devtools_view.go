@@ -583,14 +583,16 @@ func (d *devtoolsModel) viewResults(innerW, maxH int) string {
 	lines := []string{
 		title,
 		"",
-		format.TruncateEnd(fmt.Sprintf("Commands: %d   Failed: %d   Freed in linked cache folders: %s",
-			len(d.report.Results), d.report.Failed, format.FormatBytes(d.report.FreedBytes)), innerW),
+		format.TruncateEnd(fmt.Sprintf("Commands: %d   Skipped: %d   Failed: %d   Freed in linked cache folders: %s",
+			len(d.report.Results), d.report.Skipped, d.report.Failed, format.FormatBytes(d.report.FreedBytes)), innerW),
 		"",
 	}
 	var body []string
 	for _, r := range d.report.Results {
 		state := toastSuccessStyle.Render("OK  ")
-		if r.Error != "" {
+		if r.Skipped {
+			state = badgeCautionStyle.Render("SKIP")
+		} else if r.Error != "" {
 			state = toastErrorStyle.Render("FAIL")
 		}
 		freed := "-"
@@ -600,7 +602,9 @@ func (d *devtoolsModel) viewResults(innerW, maxH int) string {
 		head := fmt.Sprintf("%s %-26s %10s  %s", state, r.ID, freed, r.Duration.Round(100*time.Millisecond))
 		body = append(body, ansi.Truncate(head, innerW, "…"))
 		detail := r.Error
-		if detail == "" {
+		if r.Skipped && r.SkipReason != "" {
+			detail = r.SkipReason
+		} else if detail == "" {
 			detail = devtools.LastLine(r.Output)
 		}
 		if detail != "" {

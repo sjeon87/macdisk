@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/jeon/macdisk/internal/fsutil"
 	"github.com/jeon/macdisk/internal/scanner"
 )
 
@@ -55,6 +57,7 @@ type Result struct {
 	Groups            []Group `json:"groups"`
 	TotalReclaimable  int64   `json:"total_reclaimable"`
 	TotalFilesScanned int     `json:"total_files_scanned"`
+	SkippedDataless   int     `json:"skipped_dataless,omitempty"`
 }
 
 type candidateFile struct {
@@ -98,7 +101,7 @@ func FindFromTree(ctx context.Context, root *scanner.Node, opts Options) (*Resul
 		workers = 8
 	}
 
-	candidates := collectCandidates(root, minSize)
+	candidates, skippedDataless := collectCandidates(root, minSize)
 	if opts.ProgressFn != nil {
 		opts.ProgressFn(Progress{Stage: "collect", Processed: len(candidates), Total: len(candidates)})
 	}
@@ -116,7 +119,7 @@ func FindFromTree(ctx context.Context, root *scanner.Node, opts Options) (*Resul
 	}
 
 	if len(sizeCandidates) < 2 {
-		return &Result{TotalFilesScanned: len(candidates)}, nil
+		return &Result{TotalFilesScanned: len(candidates), SkippedDataless: skippedDataless}, nil
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -136,7 +139,7 @@ func FindFromTree(ctx context.Context, root *scanner.Node, opts Options) (*Resul
 	}
 
 	if len(partialSurvivors) < 2 {
-		return &Result{TotalFilesScanned: len(candidates)}, nil
+		return &Result{TotalFilesScanned: len(candidates), SkippedDataless: skippedDataless}, nil
 	}
 
 	if err := ctx.Err(); err != nil {
@@ -195,11 +198,13 @@ func FindFromTree(ctx context.Context, root *scanner.Node, opts Options) (*Resul
 		Groups:            groups,
 		TotalReclaimable:  totalReclaimable,
 		TotalFilesScanned: len(candidates),
+		SkippedDataless:   skippedDataless,
 	}, nil
 }
 
-func collectCandidates(root *scanner.Node, minSize int64) []candidateFile {
+func collectCandidates(root *scanner.Node, minSize int64) ([]candidateFile, int) {
 	var out []candidateFile
+	var skippedDataless int
 	seen := make(map[inodeKey]struct{})
 
 	var walk func(n *scanner.Node)
@@ -209,6 +214,11 @@ func collectCandidates(root *scanner.Node, minSize int64) []candidateFile {
 		}
 		if !n.IsDir {
 			if n.ApparentBytes < minSize || n.ApparentBytes <= 0 {
+				return
+			}
+			// Skip offloaded iCloud placeholders so hashing does not download them.
+			if n.IsDataless {
+				skippedDataless++
 				return
 			}
 			if n.Dev != 0 || n.Ino != 0 {
@@ -232,7 +242,7 @@ func collectCandidates(root *scanner.Node, minSize int64) []candidateFile {
 		}
 	}
 	walk(root)
-	return out
+	return out, skippedDataless
 }
 
 type hashKey struct {
@@ -305,7 +315,16 @@ func hashCandidates(
 }
 
 func hashPartial(path string, size int64) (string, error) {
-	f, err := os.Open(filepath.Clean(path))
+	cleanPath := filepath.Clean(path)
+	meta, err := fsutil.Lstat(cleanPath)
+	if err != nil {
+		return "", err
+	}
+	if meta.IsDataless {
+		return "", errors.New("skip offloaded dataless file")
+	}
+
+	f, err := os.Open(cleanPath)
 	if err != nil {
 		return "", err
 	}
@@ -341,7 +360,16 @@ func hashPartial(path string, size int64) (string, error) {
 }
 
 func hashFull(path string, buf []byte) (string, error) {
-	f, err := os.Open(filepath.Clean(path))
+	cleanPath := filepath.Clean(path)
+	meta, err := fsutil.Lstat(cleanPath)
+	if err != nil {
+		return "", err
+	}
+	if meta.IsDataless {
+		return "", errors.New("skip offloaded dataless file")
+	}
+
+	f, err := os.Open(cleanPath)
 	if err != nil {
 		return "", err
 	}

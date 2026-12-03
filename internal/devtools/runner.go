@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/jeon/macdisk/internal/caches"
+	"github.com/jeon/macdisk/internal/fsutil"
 )
 
 // DefaultTimeout is the time limit for one command.
@@ -210,8 +211,10 @@ type RunOptions struct {
 	// Measure scans the linked cache targets before and after each command.
 	Measure bool
 	// Output receives the live output of each command when it is not nil.
-	Output     io.Writer
-	ProgressFn func(Progress)
+	Output      io.Writer
+	ProgressFn  func(Progress)
+	ActiveCheck fsutil.ActiveChecker
+	AllowActive bool
 }
 
 // Result is the outcome of one command.
@@ -220,6 +223,8 @@ type Result struct {
 	Tool        string        `json:"tool"`
 	CommandLine string        `json:"command_line"`
 	DryRun      bool          `json:"dry_run"`
+	Skipped     bool          `json:"skipped,omitempty"`
+	SkipReason  string        `json:"skip_reason,omitempty"`
 	ExitCode    int           `json:"exit_code"`
 	Duration    time.Duration `json:"duration_ns"`
 	Output      string        `json:"output,omitempty"`
@@ -234,6 +239,7 @@ type Result struct {
 type Report struct {
 	Results    []Result `json:"results"`
 	FreedBytes int64    `json:"freed_bytes"`
+	Skipped    int      `json:"skipped,omitempty"`
 	Failed     int      `json:"failed"`
 }
 
@@ -275,6 +281,18 @@ func Run(ctx context.Context, cmds []Status, opts RunOptions) (Report, error) {
 		if opts.DryRun {
 			report.Results = append(report.Results, res)
 			continue
+		}
+		if !opts.AllowActive && opts.ActiveCheck != nil && len(st.ActiveProcesses) > 0 {
+			if proc, active := opts.ActiveCheck.ActiveProcess(st.ActiveProcesses); active {
+				res.Skipped = true
+				res.SkipReason = fmt.Sprintf("owner process %s is active", proc)
+				report.Skipped++
+				report.Results = append(report.Results, res)
+				if opts.Output != nil {
+					fmt.Fprintf(opts.Output, "SKIP %s (%s)\n", st.ID, res.SkipReason)
+				}
+				continue
+			}
 		}
 
 		var foundBefore bool

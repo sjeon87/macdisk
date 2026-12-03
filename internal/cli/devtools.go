@@ -78,6 +78,7 @@ func newDevtoolsRunCmd(deps AppDeps) *cobra.Command {
 	var sel devtools.Selection
 	var dryRun bool
 	var yes bool
+	var allowActive bool
 	var asJSON bool
 	var noMeasure bool
 	var timeout time.Duration
@@ -152,10 +153,12 @@ func newDevtoolsRunCmd(deps AppDeps) *cobra.Command {
 			}
 
 			opts := devtools.RunOptions{
-				HomeDir:  deps.HomeDir,
-				Resolver: *deps.DevResolver,
-				Timeout:  timeout,
-				Measure:  !noMeasure,
+				HomeDir:     deps.HomeDir,
+				Resolver:    *deps.DevResolver,
+				Timeout:     timeout,
+				Measure:     !noMeasure,
+				ActiveCheck: deps.ActiveCheck,
+				AllowActive: allowActive,
 			}
 			if !asJSON {
 				opts.Output = deps.Stdout
@@ -172,7 +175,9 @@ func newDevtoolsRunCmd(deps AppDeps) *cobra.Command {
 			fmt.Fprintln(deps.Stdout, "\nSummary:")
 			for _, r := range report.Results {
 				state := "ok"
-				if r.Error != "" {
+				if r.Skipped {
+					state = "SKIP"
+				} else if r.Error != "" {
 					state = "FAILED"
 				}
 				freed := "-"
@@ -180,15 +185,26 @@ func newDevtoolsRunCmd(deps AppDeps) *cobra.Command {
 					freed = format.FormatBytes(r.FreedBytes)
 				}
 				fmt.Fprintf(deps.Stdout, "  %-6s %-26s %10s  %s\n", state, r.ID, freed, r.Duration.Round(100*time.Millisecond))
-				if r.Error != "" {
+				if r.Skipped && r.SkipReason != "" {
+					fmt.Fprintf(deps.Stdout, "         %s\n", r.SkipReason)
+				} else if r.Error != "" {
 					fmt.Fprintf(deps.Stdout, "         %s\n", r.Error)
 				}
 			}
-			fmt.Fprintf(deps.Stdout, "Freed in linked cache folders: %s (%d commands, %d failed)\n",
-				format.FormatBytes(report.FreedBytes),
-				len(report.Results),
-				report.Failed,
-			)
+			if report.Skipped > 0 {
+				fmt.Fprintf(deps.Stdout, "Freed in linked cache folders: %s (%d commands, %d skipped, %d failed)\n",
+					format.FormatBytes(report.FreedBytes),
+					len(report.Results),
+					report.Skipped,
+					report.Failed,
+				)
+			} else {
+				fmt.Fprintf(deps.Stdout, "Freed in linked cache folders: %s (%d commands, %d failed)\n",
+					format.FormatBytes(report.FreedBytes),
+					len(report.Results),
+					report.Failed,
+				)
+			}
 			if report.Failed > 0 {
 				return fmt.Errorf("%d dev tool commands failed", report.Failed)
 			}
@@ -202,6 +218,7 @@ func newDevtoolsRunCmd(deps AppDeps) *cobra.Command {
 	cmd.Flags().BoolVar(&sel.All, "all", false, "Select all installed commands, including caution commands")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show the command plan without running commands")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation prompt")
+	cmd.Flags().BoolVar(&allowActive, "allow-active", false, "Run commands even when owner processes are active")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Write output as JSON")
 	cmd.Flags().BoolVar(&noMeasure, "no-measure", false, "Do not measure linked cache folders before and after")
 	cmd.Flags().DurationVar(&timeout, "timeout", devtools.DefaultTimeout, "Time limit for each command")

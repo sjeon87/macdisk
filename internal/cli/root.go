@@ -14,6 +14,7 @@ import (
 	"github.com/jeon/macdisk/internal/apps"
 	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/snapshots"
 	"github.com/jeon/macdisk/internal/support"
 	"github.com/jeon/macdisk/internal/tui"
 )
@@ -28,6 +29,10 @@ type AppDeps struct {
 	AppConfig *apps.Config
 	// DevResolver finds developer tool executables for the devtools command.
 	DevResolver *devtools.Resolver
+	// ActiveCheck reports active processes and browser locks.
+	ActiveCheck fsutil.ActiveChecker
+	// SnapshotRunner inspects and thins local APFS snapshots.
+	SnapshotRunner snapshots.Runner
 	// SupportOpts overrides support notice checks in tests. Nil uses default checks.
 	SupportOpts *support.Options
 	Stdout      io.Writer
@@ -51,6 +56,12 @@ func defaultDeps(d AppDeps) AppDeps {
 	if d.DevResolver == nil {
 		r := devtools.NewResolver(d.HomeDir)
 		d.DevResolver = &r
+	}
+	if d.ActiveCheck == nil {
+		d.ActiveCheck = fsutil.NewProcessActiveChecker()
+	}
+	if d.SnapshotRunner == nil {
+		d.SnapshotRunner = snapshots.MacRunner{}
 	}
 	if d.Stdout == nil {
 		d.Stdout = os.Stdout
@@ -86,7 +97,7 @@ func NewRootCmd(rawDeps AppDeps) *cobra.Command {
 		RunE: func(cmd *cobra.Command, args []string) error {
 			tab, ok := tui.ParseTab(tabName)
 			if !ok {
-				return fmt.Errorf("unknown tab %q: use explorer, caches, large, dupes, apps, agents, or devtools", tabName)
+				return fmt.Errorf("unknown tab %q: use explorer, caches, large, dupes, apps, agents, devtools, projects, or installers", tabName)
 			}
 			targetPath := deps.HomeDir
 			if len(args) > 0 && strings.TrimSpace(args[0]) != "" {
@@ -100,7 +111,9 @@ func NewRootCmd(rawDeps AppDeps) *cobra.Command {
 				OneFileSystem: oneFileSystem,
 				Deleter:       deps.Deleter,
 				AppConfig:     *deps.AppConfig,
-				DevResolver:   deps.DevResolver,
+				DevResolver:    deps.DevResolver,
+				ActiveCheck:    deps.ActiveCheck,
+				SnapshotRunner: deps.SnapshotRunner,
 			})
 		},
 	}
@@ -109,7 +122,7 @@ func NewRootCmd(rawDeps AppDeps) *cobra.Command {
 	rootCmd.SetErr(deps.Stderr)
 	rootCmd.SetIn(deps.Stdin)
 
-	rootCmd.Flags().StringVar(&tabName, "tab", "explorer", "Initial tab: explorer, caches, large, dupes, apps, agents, or devtools")
+	rootCmd.Flags().StringVar(&tabName, "tab", "explorer", "Initial tab: explorer, caches, large, dupes, apps, agents, devtools, projects, or installers")
 	rootCmd.Flags().BoolVar(&useApparent, "apparent", false, "Show apparent file sizes instead of allocated disk blocks")
 	rootCmd.Flags().BoolVar(&oneFileSystem, "one-file-system", false, "Stay on the root filesystem when scanning")
 
@@ -132,6 +145,10 @@ func NewRootCmd(rawDeps AppDeps) *cobra.Command {
 		newAppsCmd(deps),
 		newAgentsCmd(deps),
 		newDevtoolsCmd(deps),
+		newProjectsCmd(deps),
+		newInstallersCmd(deps),
+		newModelsCmd(deps),
+		newSnapshotsCmd(deps),
 		newTrashCmd(deps),
 	)
 

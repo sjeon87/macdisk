@@ -76,3 +76,40 @@ func TestFindStandalone(t *testing.T) {
 		t.Fatalf("unexpected entries: %+v", entries)
 	}
 }
+
+func TestFindFromTreeSkipsDatalessByDefault(t *testing.T) {
+	now := time.Now()
+	root := &scanner.Node{
+		Name:  "root",
+		Path:  "/root",
+		IsDir: true,
+		Children: []*scanner.Node{
+			{
+				Name:           "cloud_only.mov",
+				Path:           "/root/cloud_only.mov",
+				AllocatedBytes: 0,
+				ApparentBytes:  500 * 1024 * 1024,
+				ModTime:        now.Add(-60 * 24 * time.Hour),
+				IsDataless:     true,
+			},
+			{
+				Name:           "local_file.mov",
+				Path:           "/root/local_file.mov",
+				AllocatedBytes: 200 * 1024 * 1024,
+				ApparentBytes:  200 * 1024 * 1024,
+				ModTime:        now.Add(-60 * 24 * time.Hour),
+				IsDataless:     false,
+			},
+		},
+	}
+
+	excluded := FindFromTree(root, Options{MinSize: 100 * 1024 * 1024, UseApparent: true, Now: now})
+	if len(excluded) != 1 || excluded[0].Name != "local_file.mov" {
+		t.Fatalf("expected dataless file to be excluded, got %+v", excluded)
+	}
+
+	included := FindFromTree(root, Options{MinSize: 100 * 1024 * 1024, UseApparent: true, IncludeDataless: true, Now: now})
+	if len(included) != 2 || included[0].Name != "cloud_only.mov" {
+		t.Fatalf("expected dataless file to be included when IncludeDataless is true, got %+v", included)
+	}
+}

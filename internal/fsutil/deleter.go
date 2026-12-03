@@ -194,9 +194,61 @@ func (d *SafeDeleter) ValidateTarget(path string, mode DeleteMode) (string, erro
 				}
 			}
 		}
+		inTrash := mode == ModePermanent && isInsideAny(cand, trashRoots)
+		if !inTrash {
+			if reason, sensitive := checkSensitivePath(cand); sensitive {
+				return "", fmt.Errorf("target path %s is protected (%s)", cand, reason)
+			}
+		}
 	}
 
 	return absPath, nil
+}
+
+func isInsideAny(cand string, roots []string) bool {
+	for _, r := range roots {
+		if strings.HasPrefix(cand, r+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+var protectedSensitiveBasenames = map[string]struct{}{
+	".env":             {},
+	".env.local":       {},
+	".env.production":  {},
+	".env.development": {},
+	".env.staging":     {},
+	".npmrc":           {},
+	".yarnrc":          {},
+	".yarnrc.yml":      {},
+	".pypirc":          {},
+	".netrc":           {},
+}
+
+var protectedSensitiveSegments = map[string]struct{}{
+	".vscode": {},
+	".idea":   {},
+	".zed":    {},
+	".git":    {},
+}
+
+func checkSensitivePath(cand string) (string, bool) {
+	lowerBase := strings.ToLower(filepath.Base(cand))
+	if _, ok := protectedSensitiveBasenames[lowerBase]; ok {
+		return "sensitive file " + lowerBase, true
+	}
+	if strings.HasPrefix(lowerBase, "favoriteitems.sfl") ||
+		strings.HasPrefix(lowerBase, "com.apple.lssharedfilelist.favoriteitems.sfl") {
+		return "Finder favorites file", true
+	}
+	for _, seg := range strings.Split(cand, "/") {
+		if _, ok := protectedSensitiveSegments[strings.ToLower(seg)]; ok {
+			return "protected directory " + seg, true
+		}
+	}
+	return "", false
 }
 
 func (d *SafeDeleter) protectedSets() (map[string]struct{}, []string, []string) {
@@ -247,6 +299,15 @@ func (d *SafeDeleter) protectedSets() (map[string]struct{}, []string, []string) 
 		"/bin",
 		"/sbin",
 		"/dev",
+	}
+	for _, home := range d.homeVariants() {
+		prefixes = append(prefixes,
+			filepath.Join(home, ".ssh"),
+			filepath.Join(home, ".gnupg"),
+			filepath.Join(home, ".aws"),
+			filepath.Join(home, ".kube"),
+			filepath.Join(home, "Library", "Keychains"),
+		)
 	}
 
 	return exact, prefixes, trashRoots

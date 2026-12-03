@@ -50,12 +50,13 @@ func (f FileEntry) StaleScore(useApparent bool) int64 {
 
 // Options configures large and old file search behavior.
 type Options struct {
-	MinSize     int64
-	MinAge      time.Duration
-	UseApparent bool
-	SortBy      SortBy
-	Limit       int
-	Now         time.Time
+	MinSize         int64
+	MinAge          time.Duration
+	UseApparent     bool
+	IncludeDataless bool
+	SortBy          SortBy
+	Limit           int
+	Now             time.Time
 }
 
 // FindFromTree filters and sorts files from an existing scanned tree.
@@ -75,6 +76,9 @@ func FindFromTree(root *scanner.Node, opts Options) []FileEntry {
 			return
 		}
 		if !n.IsDir {
+			if n.IsDataless && !opts.IncludeDataless {
+				return
+			}
 			size := n.Size(opts.UseApparent)
 			if size < opts.MinSize {
 				return

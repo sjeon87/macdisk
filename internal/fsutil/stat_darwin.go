@@ -21,6 +21,7 @@ type FileMeta struct {
 	IsDir          bool
 	IsSymlink      bool
 	IsRegular      bool
+	IsDataless     bool
 }
 
 // Lstat reads file metadata for path without following symbolic links.
@@ -47,5 +48,6 @@ func Lstat(path string) (FileMeta, error) {
 		IsDir:          kind == unix.S_IFDIR,
 		IsSymlink:      kind == unix.S_IFLNK,
 		IsRegular:      kind == unix.S_IFREG,
+		IsDataless:     (st.Flags & unix.SF_DATALESS) != 0,
 	}, nil
 }

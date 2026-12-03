@@ -340,3 +340,63 @@ func TestForCacheTargetAndCommandLine(t *testing.T) {
 		t.Fatalf("unresolved command line = %q", got)
 	}
 }
+
+type mockDevActiveChecker struct {
+	procs map[string]bool
+}
+
+func (m mockDevActiveChecker) ActiveProcess(names []string) (string, bool) {
+	for _, n := range names {
+		if m.procs[n] {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+func (mockDevActiveChecker) ActiveBrowserLock(string) (bool, string) {
+	return false, ""
+}
+
+func TestRunSkipsActiveToolUnlessAllowed(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	bin := filepath.Join(root, "bin")
+	marker := filepath.Join(root, "calls.log")
+	writeScript(t, bin, "pnpm", `echo "pnpm $*" >> "`+marker+`"`)
+	writeScript(t, bin, "go", `echo "go $*" >> "`+marker+`"`)
+
+	r := testResolver(home, bin)
+	statuses := Resolve(DefaultCatalog(), r)
+	chosen, err := Select(statuses, Selection{IDs: []string{"pnpm-store-prune", "go-clean-testcache"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	checker := mockDevActiveChecker{procs: map[string]bool{"pnpm": true}}
+	rep, err := Run(context.Background(), chosen, RunOptions{
+		HomeDir:     home,
+		Resolver:    r,
+		ActiveCheck: checker,
+	})
+	if err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if rep.Skipped != 1 || rep.Failed != 0 || !rep.Results[0].Skipped || rep.Results[0].SkipReason == "" {
+		t.Fatalf("unexpected skip report: %+v", rep)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || strings.TrimSpace(string(data)) != "go clean -testcache" {
+		t.Fatalf("unexpected executed commands: %q, %v", data, err)
+	}
+
+	rep2, err := Run(context.Background(), chosen[:1], RunOptions{
+		HomeDir:     home,
+		Resolver:    r,
+		ActiveCheck: checker,
+		AllowActive: true,
+	})
+	if err != nil || rep2.Skipped != 0 || rep2.Failed != 0 {
+		t.Fatalf("AllowActive run failed: rep=%+v err=%v", rep2, err)
+	}
+}

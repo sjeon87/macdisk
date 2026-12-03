@@ -16,6 +16,7 @@ import (
 	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/models"
 )
 
 var agentAgePresets = []agePreset{
@@ -62,12 +63,25 @@ type agentsModel struct {
 	scanning    bool
 	loaded      bool
 	scanErr     string
+
+	showModels     bool
+	modelResult    *models.ScanResult
+	modelScanning  bool
+	modelLoaded    bool
+	modelErr       string
+	providerCursor int
+	providerScroll int
+	modelCursor    int
+	modelScroll    int
+	focusModels    bool
+	modelSelected  map[string]bool
 }
 
 func newAgentsModel() agentsModel {
 	return agentsModel{
-		selected: make(map[string]bool),
-		sortBy:   "size",
+		selected:      make(map[string]bool),
+		modelSelected: make(map[string]bool),
+		sortBy:        "size",
 	}
 }
 
@@ -321,6 +335,17 @@ func (a *agentsModel) gatherDeleteTargets(app *Model) ([]DeleteTarget, bool) {
 }
 
 func (a *agentsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
+	if msg.String() == "v" {
+		a.showModels = !a.showModels
+		if a.showModels && !a.modelLoaded && !a.modelScanning && !app.cfg.DisableAutoScan {
+			return app.startModelsScan()
+		}
+		return nil
+	}
+	if a.showModels {
+		return a.updateModels(msg, bodyHeight, app)
+	}
+
 	ag := a.currentAgent()
 	vis := a.visibleItemsFor(ag)
 
@@ -483,6 +508,9 @@ func (a *agentsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd
 }
 
 func (a *agentsModel) view(width, height int, spin spinner.Model) string {
+	if a.showModels {
+		return a.viewModels(width, height, spin)
+	}
 	if a.scanning {
 		msg := fmt.Sprintf("%s Scanning AI agent session and cache folders...", spin.View())
 		return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, panelBorderStyle.Padding(1, 3).Render(msg))
@@ -690,4 +718,478 @@ func shortKindTag(k agents.ItemKind) string {
 	default:
 		return "item"
 	}
+}
+
+func (a *agentsModel) setModelResult(res *models.ScanResult, err error) {
+	a.modelScanning = false
+	a.modelLoaded = true
+	if err != nil {
+		a.modelErr = err.Error()
+		return
+	}
+	a.modelErr = ""
+	a.modelResult = res
+	a.modelSelected = make(map[string]bool)
+	if res == nil || a.providerCursor >= len(res.Providers) {
+		a.providerCursor = 0
+	}
+	a.providerScroll = 0
+	a.modelCursor = 0
+	a.modelScroll = 0
+	a.focusModels = false
+}
+
+func (a *agentsModel) currentProvider() *models.ProviderSummary {
+	if a.modelResult == nil || a.providerCursor < 0 || a.providerCursor >= len(a.modelResult.Providers) {
+		return nil
+	}
+	return &a.modelResult.Providers[a.providerCursor]
+}
+
+func (a *agentsModel) visibleModelsFor(ps *models.ProviderSummary) []models.ModelItem {
+	if ps == nil {
+		return nil
+	}
+	minAge := agentAgePresets[a.ageIdx].Dur
+	out := make([]models.ModelItem, 0, len(ps.Items))
+	for _, it := range ps.Items {
+		if minAge > 0 && it.Age < minAge {
+			continue
+		}
+		out = append(out, it)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if a.sortBy == "age" {
+			if out[i].Age != out[j].Age {
+				return out[i].Age > out[j].Age
+			}
+		}
+		if out[i].SizeBytes != out[j].SizeBytes {
+			return out[i].SizeBytes > out[j].SizeBytes
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out
+}
+
+func (a *agentsModel) applyModelsDelete(succeeded []DeleteTarget) {
+	if a.modelResult == nil {
+		return
+	}
+	deleted := make(map[string]bool, len(succeeded))
+	for _, s := range succeeded {
+		deleted[s.Path] = true
+	}
+
+	var keptProviders []models.ProviderSummary
+	var allItems []models.ModelItem
+	var totalBytes int64
+	for _, ps := range a.modelResult.Providers {
+		var keptItems []models.ModelItem
+		var provBytes int64
+		for _, it := range ps.Items {
+			var remPaths []string
+			for _, p := range it.Paths {
+				if !deleted[p] {
+					remPaths = append(remPaths, p)
+				}
+			}
+			if len(remPaths) == 0 || deleted[it.PrimaryPath] {
+				delete(a.modelSelected, it.ID)
+				continue
+			}
+			it.Paths = remPaths
+			keptItems = append(keptItems, it)
+			provBytes += it.SizeBytes
+			allItems = append(allItems, it)
+		}
+		ps.Items = keptItems
+		ps.ModelCount = len(keptItems)
+		ps.TotalBytes = provBytes
+		if len(keptItems) > 0 {
+			keptProviders = append(keptProviders, ps)
+			totalBytes += provBytes
+		}
+	}
+	a.modelResult.Providers = keptProviders
+	a.modelResult.Items = allItems
+	a.modelResult.TotalBytes = totalBytes
+	a.modelResult.TotalCount = len(allItems)
+	if a.providerCursor >= len(keptProviders) {
+		a.providerCursor = len(keptProviders) - 1
+	}
+	if a.providerCursor < 0 {
+		a.providerCursor = 0
+	}
+	a.modelCursor = 0
+	a.modelScroll = 0
+}
+
+func (a *agentsModel) gatherModelDeleteTargets() ([]DeleteTarget, bool) {
+	if a.modelResult == nil {
+		return nil, false
+	}
+	var chosen []models.ModelItem
+	for _, ps := range a.modelResult.Providers {
+		for _, it := range ps.Items {
+			if a.modelSelected[it.ID] {
+				chosen = append(chosen, it)
+			}
+		}
+	}
+	if len(chosen) == 0 {
+		ps := a.currentProvider()
+		vis := a.visibleModelsFor(ps)
+		if a.focusModels && a.modelCursor >= 0 && a.modelCursor < len(vis) {
+			chosen = append(chosen, vis[a.modelCursor])
+		} else {
+			chosen = append(chosen, vis...)
+		}
+	}
+	var targets []DeleteTarget
+	seenPaths := make(map[string]bool)
+	hasShared := false
+	for _, it := range chosen {
+		if it.SharedBlobs {
+			hasShared = true
+		}
+		paths := it.Paths
+		if len(paths) == 0 && it.PrimaryPath != "" {
+			paths = []string{it.PrimaryPath}
+		}
+		for _, p := range paths {
+			if seenPaths[p] {
+				continue
+			}
+			seenPaths[p] = true
+			sz, _ := fsutil.MeasurePathSize(p)
+			if sz == 0 && len(paths) == 1 {
+				sz = it.SizeBytes
+			}
+			targets = append(targets, DeleteTarget{
+				Path:  p,
+				Label: it.Name,
+				Bytes: sz,
+				Meta:  it.ID,
+			})
+		}
+	}
+	return targets, hasShared
+}
+
+func (a *agentsModel) updateModels(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
+	ps := a.currentProvider()
+	vis := a.visibleModelsFor(ps)
+
+	switch msg.String() {
+	case "j", "down":
+		if a.focusModels {
+			if a.modelCursor < len(vis)-1 {
+				a.modelCursor++
+			}
+		} else if a.modelResult != nil && a.providerCursor < len(a.modelResult.Providers)-1 {
+			a.providerCursor++
+			a.modelCursor = 0
+			a.modelScroll = 0
+		}
+	case "k", "up":
+		if a.focusModels {
+			if a.modelCursor > 0 {
+				a.modelCursor--
+			}
+		} else if a.providerCursor > 0 {
+			a.providerCursor--
+			a.modelCursor = 0
+			a.modelScroll = 0
+		}
+	case "g":
+		if a.focusModels {
+			a.modelCursor = 0
+			a.modelScroll = 0
+		} else {
+			a.providerCursor = 0
+			a.providerScroll = 0
+			a.modelCursor = 0
+		}
+	case "G":
+		if a.focusModels {
+			if len(vis) > 0 {
+				a.modelCursor = len(vis) - 1
+			}
+		} else if a.modelResult != nil && len(a.modelResult.Providers) > 0 {
+			a.providerCursor = len(a.modelResult.Providers) - 1
+			a.modelCursor = 0
+		}
+	case "enter", "l", "right":
+		if len(vis) > 0 {
+			a.focusModels = true
+		}
+	case "h", "left", "esc":
+		a.focusModels = false
+	case " ":
+		if a.focusModels {
+			if a.modelCursor >= 0 && a.modelCursor < len(vis) {
+				it := vis[a.modelCursor]
+				if a.modelSelected[it.ID] {
+					delete(a.modelSelected, it.ID)
+				} else {
+					a.modelSelected[it.ID] = true
+				}
+			}
+		} else if len(vis) > 0 {
+			allChecked := true
+			for _, it := range vis {
+				if !a.modelSelected[it.ID] {
+					allChecked = false
+					break
+				}
+			}
+			for _, it := range vis {
+				if allChecked {
+					delete(a.modelSelected, it.ID)
+				} else {
+					a.modelSelected[it.ID] = true
+				}
+			}
+		}
+	case "u":
+		a.modelSelected = make(map[string]bool)
+	case "t":
+		a.ageIdx = (a.ageIdx + 1) % len(agentAgePresets)
+		a.modelCursor = 0
+		a.modelScroll = 0
+	case "s":
+		if a.sortBy == "size" {
+			a.sortBy = "age"
+		} else {
+			a.sortBy = "size"
+		}
+	case "o":
+		if a.focusModels && a.modelCursor >= 0 && a.modelCursor < len(vis) {
+			return revealInFinderCmd(vis[a.modelCursor].PrimaryPath)
+		}
+		if ps != nil && len(ps.RootPaths) > 0 {
+			return revealInFinderCmd(ps.RootPaths[0])
+		}
+	case "d":
+		targets, hasShared := a.gatherModelDeleteTargets()
+		if len(targets) == 0 {
+			return nil
+		}
+		if hasShared {
+			app.setToast("Shared Ollama blobs stay protected. Use ollama rm to remove all unused layers.", false)
+		}
+		app.openDeleteModal(fsutil.ModeTrash, "models", "Move Local AI Models to Trash", "", targets)
+	case "D":
+		targets, hasShared := a.gatherModelDeleteTargets()
+		if len(targets) == 0 {
+			return nil
+		}
+		warn := "Permanent delete removes local model weights without using Trash."
+		if hasShared {
+			warn = "Shared Ollama blobs remain protected. Permanent delete removes only unshared files."
+		}
+		app.openDeleteModal(fsutil.ModePermanent, "models", "Delete Local AI Models Permanently", warn, targets)
+	case "r":
+		return app.withVolumeRefresh(app.startModelsScan())
+	}
+
+	provRows := maxInt(1, bodyHeight-4)
+	modRows := maxInt(1, bodyHeight-5)
+	if a.providerCursor < a.providerScroll {
+		a.providerScroll = a.providerCursor
+	}
+	if a.providerCursor >= a.providerScroll+provRows {
+		a.providerScroll = a.providerCursor - provRows + 1
+	}
+	if a.modelCursor < a.modelScroll {
+		a.modelScroll = a.modelCursor
+	}
+	if a.modelCursor >= a.modelScroll+modRows {
+		a.modelScroll = a.modelCursor - modRows + 1
+	}
+	return nil
+}
+
+func (a *agentsModel) viewModels(width, height int, spin spinner.Model) string {
+	if a.modelScanning {
+		msg := fmt.Sprintf("%s Scanning local AI model stores...", spin.View())
+		return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, panelBorderStyle.Padding(1, 3).Render(msg))
+	}
+	if a.modelErr != "" {
+		return lipgloss.Place(width, height, lipgloss.Center, lipgloss.Center, toastErrorStyle.Render("Local models scan failed: "+a.modelErr))
+	}
+
+	var totalBytes, selBytes int64
+	var selCount int
+	if a.modelResult != nil {
+		totalBytes = a.modelResult.TotalBytes
+		for _, ps := range a.modelResult.Providers {
+			for _, it := range ps.Items {
+				if a.modelSelected[it.ID] {
+					selCount++
+					selBytes += it.SizeBytes
+				}
+			}
+		}
+	}
+
+	topLeft := titleStyle.Render("Local AI Models")
+	topRight := mutedStyle.Render(fmt.Sprintf(
+		"Age: %s (t) | Sort: %s (s) | Total: %s | Sel: %d (%s) | v: Agents",
+		agentAgePresets[a.ageIdx].Label,
+		a.sortBy,
+		format.FormatBytes(totalBytes),
+		selCount,
+		format.FormatBytes(selBytes),
+	))
+	topLine := joinLeftRight(topLeft, topRight, width)
+
+	boxH := height - 3
+	if boxH < 4 {
+		boxH = 4
+	}
+
+	if a.modelResult == nil || len(a.modelResult.Providers) == 0 {
+		emptyMsg := "No local AI model stores found."
+		if !a.modelLoaded {
+			emptyMsg = "Press r to scan local AI model stores."
+		}
+		return topLine + "\n" + activePanelBorderStyle.Width(width-2).Height(boxH).Render(mutedStyle.Render(emptyMsg))
+	}
+
+	leftW := width * 36 / 100
+	if leftW < 28 {
+		leftW = 28
+	}
+	rightW := width - leftW
+	if rightW < 36 {
+		rightW = 36
+		leftW = width - rightW
+	}
+
+	leftContent := a.renderProvidersPane(leftW-2, boxH)
+	rightContent := a.renderModelsPane(rightW-2, boxH)
+
+	leftStyle := activePanelBorderStyle
+	rightStyle := panelBorderStyle
+	if a.focusModels {
+		leftStyle = panelBorderStyle
+		rightStyle = activePanelBorderStyle
+	}
+	leftBox := leftStyle.Width(leftW - 2).Height(boxH).Render(leftContent)
+	rightBox := rightStyle.Width(rightW - 2).Height(boxH).Render(rightContent)
+	return topLine + "\n" + lipgloss.JoinHorizontal(lipgloss.Top, leftBox, rightBox)
+}
+
+func (a *agentsModel) renderProvidersPane(w, h int) string {
+	rows := maxInt(1, h-1)
+	if a.providerCursor < a.providerScroll {
+		a.providerScroll = a.providerCursor
+	}
+	if a.providerCursor >= a.providerScroll+rows {
+		a.providerScroll = a.providerCursor - rows + 1
+	}
+
+	nameW := maxInt(6, w-19)
+	lines := []string{ansi.Truncate(mutedStyle.Render(fmt.Sprintf("    %-*s %3s %10s", nameW, "Provider", "Num", "Size")), w, "")}
+
+	end := a.providerScroll + rows
+	if end > len(a.modelResult.Providers) {
+		end = len(a.modelResult.Providers)
+	}
+	for i := a.providerScroll; i < end; i++ {
+		ps := a.modelResult.Providers[i]
+		checkedAny := false
+		for _, it := range ps.Items {
+			if a.modelSelected[it.ID] {
+				checkedAny = true
+				break
+			}
+		}
+		isSel := i == a.providerCursor
+		mark := RenderCheckedMark(checkedAny, isSel)
+		namePad := padRightWidth(format.TruncateEnd(ps.Name, nameW), nameW)
+		sizeStr := format.FormatBytes(ps.TotalBytes)
+
+		var row string
+		if isSel {
+			row = mark + selectedRowStyle.Render(fmt.Sprintf(" %s %3d %10s", namePad, ps.ModelCount, sizeStr))
+		} else {
+			row = fmt.Sprintf("%s %s %3d %10s", mark, namePad, ps.ModelCount, sizeStr)
+		}
+		lines = append(lines, RenderFullWidthRow(w, isSel, row))
+	}
+	return strings.Join(lines, "\n")
+}
+
+func (a *agentsModel) renderModelsPane(w, h int) string {
+	ps := a.currentProvider()
+	if ps == nil {
+		return mutedStyle.Render("Select an AI model provider.")
+	}
+
+	summaryLine := ansi.Truncate(titleStyle.Render(ps.Name)+"  "+mutedStyle.Render(fmt.Sprintf(
+		"%d models | %s",
+		ps.ModelCount,
+		format.FormatBytes(ps.TotalBytes),
+	)), w, "…")
+
+	vis := a.visibleModelsFor(ps)
+	if len(vis) == 0 {
+		return summaryLine + "\n" + mutedStyle.Render("No models match the active age filter.")
+	}
+
+	rows := maxInt(1, h-2)
+	if a.modelCursor >= len(vis) {
+		a.modelCursor = len(vis) - 1
+	}
+	if a.modelCursor < 0 {
+		a.modelCursor = 0
+	}
+	if a.modelCursor < a.modelScroll {
+		a.modelScroll = a.modelCursor
+	}
+	if a.modelCursor >= a.modelScroll+rows {
+		a.modelScroll = a.modelCursor - rows + 1
+	}
+
+	curItem := vis[a.modelCursor]
+	subHdr := mutedStyle.Render("    Safety    Model / Age / Size")
+	if curItem.Hint != "" {
+		subHdr = badgeCautionStyle.Render(curItem.Hint)
+	}
+	lines := []string{summaryLine, ansi.Truncate(subHdr, w, "…")}
+
+	fixed := 32 // mark(4) + badge(9) + spaces(2) + age(6) + size(10) + 1
+	nameW := maxInt(8, w-fixed)
+	now := time.Now()
+	end := a.modelScroll + rows
+	if end > len(vis) {
+		end = len(vis)
+	}
+	for i := a.modelScroll; i < end; i++ {
+		it := vis[i]
+		isActiveSel := i == a.modelCursor && a.focusModels
+		mark := RenderCheckedMark(a.modelSelected[it.ID], isActiveSel)
+		badge := badgeCautionStyle.Render("[CAUTION]")
+		if isActiveSel {
+			badge = badgeCautionStyle.Background(colorSelectedBg).Render("[CAUTION]")
+		}
+		namePad := padRightWidth(format.TruncateMiddle(it.Name, nameW), nameW)
+		ageStr := format.FormatAge(it.ModTime, now)
+		sizeStr := format.FormatBytes(it.SizeBytes)
+
+		var row string
+		if isActiveSel {
+			row = mark + selectedRowStyle.Render(" ") + badge + selectedRowStyle.Render(fmt.Sprintf(" %s %6s %10s", namePad, ageStr, sizeStr))
+		} else {
+			row = fmt.Sprintf("%s %s %s %6s %10s", mark, badge, namePad, ageStr, sizeStr)
+			if i == a.modelCursor {
+				row = normalTextStyle.Render(row)
+			}
+		}
+		lines = append(lines, RenderFullWidthRow(w, isActiveSel, row))
+	}
+	return strings.Join(lines, "\n")
 }

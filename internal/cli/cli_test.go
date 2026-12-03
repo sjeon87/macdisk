@@ -19,6 +19,10 @@ import (
 	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/installers"
+	"github.com/jeon/macdisk/internal/models"
+	"github.com/jeon/macdisk/internal/projects"
+	"github.com/jeon/macdisk/internal/snapshots"
 	"github.com/jeon/macdisk/internal/support"
 )
 
@@ -97,7 +101,7 @@ func TestCLIScanLargeDupesJSONAndDryRun(t *testing.T) {
 	backend := &cliMockBackend{}
 	deleter := fsutil.NewSafeDeleter(backend, home, "")
 	appCfg := apps.Config{HomeDir: home, AppDirs: []string{filepath.Join(root, "Applications")}}
-	deps := AppDeps{HomeDir: home, Deleter: deleter, AppConfig: &appCfg}
+	deps := AppDeps{HomeDir: home, Deleter: deleter, AppConfig: &appCfg, ActiveCheck: fsutil.NoopActiveChecker{}}
 
 	// version
 	verOut, err := runCLICommand(t, deps, "version")
@@ -202,7 +206,7 @@ func TestCLICachesAndAppsFixtures(t *testing.T) {
 	backend := &cliMockBackend{}
 	deleter := fsutil.NewSafeDeleter(backend, home, "")
 	appCfg := apps.Config{HomeDir: home, AppDirs: []string{appDir}}
-	deps := AppDeps{HomeDir: home, Deleter: deleter, AppConfig: &appCfg}
+	deps := AppDeps{HomeDir: home, Deleter: deleter, AppConfig: &appCfg, ActiveCheck: fsutil.NoopActiveChecker{}}
 
 	// caches --json
 	cachesOut, err := runCLICommand(t, deps, "caches", "--json")
@@ -291,7 +295,7 @@ func TestCLIAgentsFixtures(t *testing.T) {
 	backend := &cliMockBackend{}
 	deleter := fsutil.NewSafeDeleter(backend, home, "")
 	appCfg := apps.Config{HomeDir: home}
-	deps := AppDeps{HomeDir: home, Deleter: deleter, AppConfig: &appCfg}
+	deps := AppDeps{HomeDir: home, Deleter: deleter, AppConfig: &appCfg, ActiveCheck: fsutil.NoopActiveChecker{}}
 
 	// agents --json
 	out, err := runCLICommand(t, deps, "agents", "--json")
@@ -347,6 +351,7 @@ func newSupportTestDeps(home string, appDirs []string, backend *cliMockBackend, 
 		Deleter:     fsutil.NewSafeDeleter(backend, home, ""),
 		AppConfig:   &appCfg,
 		DevResolver: devResolver,
+		ActiveCheck: fsutil.NoopActiveChecker{},
 		SupportOpts: &support.Options{
 			HomeDir:       home,
 			MinFreedBytes: 1024,
@@ -524,4 +529,244 @@ echo "Removed 1 package"`)
 		t.Fatalf("devtools run failed: %v", err)
 	}
 	assertSupportNotice(t, "devtools run", stdout, stderr)
+}
+
+type cliMockActiveChecker struct {
+	procs map[string]bool
+	locks map[string]string
+}
+
+func (m cliMockActiveChecker) ActiveProcess(names []string) (string, bool) {
+	for _, n := range names {
+		if m.procs[n] {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+func (m cliMockActiveChecker) ActiveBrowserLock(dir string) (bool, string) {
+	if r, ok := m.locks[dir]; ok {
+		return true, r
+	}
+	return false, ""
+}
+
+func TestCLICachesActiveGuardsAndAllowActive(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	hbDir := filepath.Join(home, "Library", "Caches", "Homebrew")
+	chromeCache := filepath.Join(home, "Library", "Caches", "Google")
+	chromeSupport := filepath.Join(home, "Library", "Application Support", "Google", "Chrome")
+	idleCache := filepath.Join(home, "Library", "Caches", "com.example.Idle")
+	for _, d := range []string{hbDir, chromeCache, chromeSupport, idleCache} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{
+		filepath.Join(hbDir, "pkg.tgz"),
+		filepath.Join(chromeCache, "cache.bin"),
+		filepath.Join(idleCache, "idle.bin"),
+	} {
+		if err := os.WriteFile(f, make([]byte, 8192), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checker := cliMockActiveChecker{
+		procs: map[string]bool{"brew": true},
+		locks: map[string]string{chromeSupport: "browser process 88 is active"},
+	}
+	backend := &cliMockBackend{}
+	deleter := fsutil.NewSafeDeleter(backend, home, "")
+	deps := AppDeps{HomeDir: home, Deleter: deleter, ActiveCheck: checker}
+
+	out, err := runCLICommand(t, deps, "caches", "clean", "--all", "--yes", "--json")
+	if err != nil {
+		t.Fatalf("caches clean failed: %v", err)
+	}
+	var rep caches.CleanReport
+	if err := json.Unmarshal([]byte(out), &rep); err != nil {
+		t.Fatalf("invalid clean JSON: %v", err)
+	}
+	if rep.Skipped != 2 || rep.Failed != 0 {
+		t.Fatalf("expected Skipped=2, Failed=0, got %+v", rep)
+	}
+	if _, err := os.Stat(filepath.Join(hbDir, "pkg.tgz")); err != nil {
+		t.Fatalf("active homebrew cache was deleted")
+	}
+	if _, err := os.Stat(chromeCache); err != nil {
+		t.Fatalf("active chrome cache was deleted")
+	}
+	if _, err := os.Stat(idleCache); !os.IsNotExist(err) {
+		t.Fatalf("idle cache was not cleaned")
+	}
+
+	outAllow, err := runCLICommand(t, deps, "caches", "clean", "--target", "homebrew", "--allow-active", "--yes", "--json")
+	if err != nil {
+		t.Fatalf("caches clean --allow-active failed: %v", err)
+	}
+	var repAllow caches.CleanReport
+	if err := json.Unmarshal([]byte(outAllow), &repAllow); err != nil {
+		t.Fatalf("invalid clean --allow-active JSON: %v", err)
+	}
+	if repAllow.Skipped != 0 || repAllow.Failed != 0 {
+		t.Fatalf("expected Skipped=0 with --allow-active, got %+v", repAllow)
+	}
+	if _, err := os.Stat(filepath.Join(hbDir, "pkg.tgz")); !os.IsNotExist(err) {
+		t.Fatalf("homebrew cache not cleaned under --allow-active")
+	}
+}
+
+type cliMockSnapshotRunner struct {
+	listOut string
+	thinOut string
+}
+
+func (m cliMockSnapshotRunner) ListLocalSnapshots(context.Context, string) (string, error) {
+	return m.listOut, nil
+}
+
+func (m cliMockSnapshotRunner) ThinLocalSnapshots(context.Context, string, uint64, int) (string, error) {
+	return m.thinOut, nil
+}
+
+func (cliMockSnapshotRunner) PurgeableSpace(context.Context, string) (uint64, error) {
+	return 2 << 30, nil
+}
+
+func TestCLINewReclaimersFixtures(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	oldTime := time.Now().Add(-30 * 24 * time.Hour)
+
+	// 1. Projects fixture.
+	projRoot := filepath.Join(home, "Projects", "demo-web")
+	nmFile := filepath.Join(projRoot, "node_modules", "pkg", "index.js")
+	pkgJSON := filepath.Join(projRoot, "package.json")
+	for _, p := range []string{pkgJSON, nmFile} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 8192), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chtimes(p, oldTime, oldTime)
+	}
+	_ = os.Chtimes(filepath.Join(projRoot, "node_modules"), oldTime, oldTime)
+	_ = os.Chtimes(projRoot, oldTime, oldTime)
+
+	// 2. Installers fixture.
+	dmgPath := filepath.Join(home, "Downloads", "SampleInstaller.dmg")
+	if err := os.MkdirAll(filepath.Dir(dmgPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dmgPath, make([]byte, 16384), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(dmgPath, oldTime, oldTime)
+
+	// 3. Models fixture (Hugging Face).
+	hfWeight := filepath.Join(home, ".cache", "huggingface", "hub", "models--demo--tiny", "model.bin")
+	if err := os.MkdirAll(filepath.Dir(hfWeight), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hfWeight, make([]byte, 16384), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(hfWeight, oldTime, oldTime)
+
+	backend := &cliMockBackend{}
+	deps := AppDeps{
+		HomeDir:     home,
+		Deleter:     fsutil.NewSafeDeleter(backend, home, ""),
+		ActiveCheck: fsutil.NoopActiveChecker{},
+		SnapshotRunner: cliMockSnapshotRunner{
+			listOut: "Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-01-100000.local\n",
+			thinOut: "Thinned local snapshots:\ncom.apple.TimeMachine.2026-12-01-100000.local\n",
+		},
+	}
+
+	// projects --list-profiles --json
+	profOut, err := runCLICommand(t, deps, "projects", "--list-profiles", "--json")
+	if err != nil {
+		t.Fatalf("projects --list-profiles failed: %v", err)
+	}
+	var profList []projects.Profile
+	if err := json.Unmarshal([]byte(profOut), &profList); err != nil || len(profList) < 15 {
+		t.Fatalf("unexpected profiles output: len=%d err=%v", len(profList), err)
+	}
+
+	// projects --json and clean --stale --dry-run
+	projOut, err := runCLICommand(t, deps, "projects", filepath.Join(home, "Projects"), "--json")
+	if err != nil {
+		t.Fatalf("projects --json failed: %v", err)
+	}
+	var projRes projects.ScanResult
+	if err := json.Unmarshal([]byte(projOut), &projRes); err != nil || len(projRes.Items) != 1 {
+		t.Fatalf("unexpected projects scan JSON: %+v err=%v", projRes, err)
+	}
+	projDry, err := runCLICommand(t, deps, "projects", "clean", filepath.Join(home, "Projects"), "--stale", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("projects clean --dry-run failed: %v", err)
+	}
+	var projClean projects.CleanReport
+	if err := json.Unmarshal([]byte(projDry), &projClean); err != nil || len(projClean.Results) != 1 || len(backend.trashed) != 0 {
+		t.Fatalf("unexpected projects clean dry-run: %+v err=%v", projClean, err)
+	}
+
+	// installers --json and clean --all --dry-run
+	instOut, err := runCLICommand(t, deps, "installers", filepath.Join(home, "Downloads"), "--json")
+	if err != nil {
+		t.Fatalf("installers --json failed: %v", err)
+	}
+	var instRes installers.ScanResult
+	if err := json.Unmarshal([]byte(instOut), &instRes); err != nil || len(instRes.Items) != 1 {
+		t.Fatalf("unexpected installers JSON: %+v err=%v", instRes, err)
+	}
+	instDry, err := runCLICommand(t, deps, "installers", "clean", filepath.Join(home, "Downloads"), "--all", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("installers clean --dry-run failed: %v", err)
+	}
+	var instClean installers.CleanReport
+	if err := json.Unmarshal([]byte(instDry), &instClean); err != nil || len(instClean.Results) != 1 || len(backend.trashed) != 0 {
+		t.Fatalf("unexpected installers clean dry-run: %+v err=%v", instClean, err)
+	}
+
+	// models --json and clean --all --dry-run
+	modOut, err := runCLICommand(t, deps, "models", "--json")
+	if err != nil {
+		t.Fatalf("models --json failed: %v", err)
+	}
+	var modRes models.ScanResult
+	if err := json.Unmarshal([]byte(modOut), &modRes); err != nil || len(modRes.Items) != 1 {
+		t.Fatalf("unexpected models JSON: %+v err=%v", modRes, err)
+	}
+	modDry, err := runCLICommand(t, deps, "models", "clean", "--all", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("models clean --dry-run failed: %v", err)
+	}
+	var modClean models.CleanReport
+	if err := json.Unmarshal([]byte(modDry), &modClean); err != nil || len(modClean.Results) != 1 || len(backend.trashed) != 0 {
+		t.Fatalf("unexpected models clean dry-run: %+v err=%v", modClean, err)
+	}
+
+	// snapshots --json and thin --dry-run --json
+	snapOut, err := runCLICommand(t, deps, "snapshots", "--mount", root, "--json")
+	if err != nil {
+		t.Fatalf("snapshots --json failed: %v", err)
+	}
+	var snapRes snapshots.ScanResult
+	if err := json.Unmarshal([]byte(snapOut), &snapRes); err != nil || snapRes.TimeMachineCount != 1 {
+		t.Fatalf("unexpected snapshots JSON: %+v err=%v", snapRes, err)
+	}
+	thinOut, err := runCLICommand(t, deps, "snapshots", "thin", "--mount", root, "--bytes", "2GB", "--dry-run", "--json")
+	if err != nil {
+		t.Fatalf("snapshots thin --dry-run failed: %v", err)
+	}
+	var thinRep snapshots.ThinReport
+	if err := json.Unmarshal([]byte(thinOut), &thinRep); err != nil || !thinRep.DryRun || thinRep.RequestedBytes != 2*1000*1000*1000 {
+		t.Fatalf("unexpected snapshots thin dry-run: %+v err=%v", thinRep, err)
+	}
 }

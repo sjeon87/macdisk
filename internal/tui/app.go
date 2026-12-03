@@ -23,7 +23,11 @@ import (
 	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/format"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/installers"
+	"github.com/jeon/macdisk/internal/models"
+	"github.com/jeon/macdisk/internal/projects"
 	"github.com/jeon/macdisk/internal/scanner"
+	"github.com/jeon/macdisk/internal/snapshots"
 	"github.com/jeon/macdisk/internal/support"
 )
 
@@ -40,6 +44,10 @@ type Config struct {
 	DisableAutoScan bool
 	// DevResolver finds developer tool executables. Nil means the default resolver.
 	DevResolver *devtools.Resolver
+	// ActiveCheck reports active processes and browser locks. Nil uses ProcessActiveChecker.
+	ActiveCheck fsutil.ActiveChecker
+	// SnapshotRunner inspects and thins local APFS snapshots. Nil uses MacRunner.
+	SnapshotRunner snapshots.Runner
 	// OpenURL opens a web URL in the browser. Nil uses macOS open.
 	OpenURL func(string) error
 	// PostExitWriter receives the optional post-exit support summary. Nil uses os.Stdout.
@@ -83,6 +91,35 @@ type appsScanDoneMsg struct {
 
 type agentsScanDoneMsg struct {
 	Result *agents.ScanResult
+	Err    error
+	Gen    int
+}
+
+type modelsScanDoneMsg struct {
+	Result *models.ScanResult
+	Err    error
+	Gen    int
+}
+
+type snapshotsScanDoneMsg struct {
+	Result *snapshots.ScanResult
+	Err    error
+	Gen    int
+}
+
+type snapshotsThinDoneMsg struct {
+	Report snapshots.ThinReport
+	Err    error
+}
+
+type projectsScanDoneMsg struct {
+	Result *projects.ScanResult
+	Err    error
+	Gen    int
+}
+
+type installersScanDoneMsg struct {
+	Result *installers.ScanResult
 	Err    error
 	Gen    int
 }
@@ -210,6 +247,8 @@ type Model struct {
 	apps       appsModel
 	agents     agentsModel
 	devtools   devtoolsModel
+	projects   projectsModel
+	installers installersModel
 
 	scanTracker   *scanProgressTracker
 	dupesTracker  *dupesProgressTracker
@@ -247,6 +286,12 @@ func NewModel(cfg Config) Model {
 		r := devtools.NewResolver(cfg.HomeDir)
 		cfg.DevResolver = &r
 	}
+	if cfg.ActiveCheck == nil {
+		cfg.ActiveCheck = fsutil.NewProcessActiveChecker()
+	}
+	if cfg.SnapshotRunner == nil {
+		cfg.SnapshotRunner = snapshots.MacRunner{}
+	}
 
 	sp := spinner.New()
 	sp.Spinner = spinner.Dot
@@ -264,6 +309,8 @@ func NewModel(cfg Config) Model {
 		apps:          newAppsModel(),
 		agents:        newAgentsModel(),
 		devtools:      newDevtoolsModel(),
+		projects:      newProjectsModel(),
+		installers:    newInstallersModel(),
 		scanTracker:   &scanProgressTracker{},
 		dupesTracker:  &dupesProgressTracker{},
 		deleteTracker: &deleteProgressTracker{},
@@ -304,7 +351,7 @@ func (m Model) printPostExitSummary() {
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{
 		m.spinner.Tick,
-		fetchVolumeCmd(m.cfg.VolumePath),
+		fetchVolumeCmd(m.cfg.VolumePath, m.cfg.SnapshotRunner),
 	}
 	if !m.cfg.DisableAutoScan {
 		if cmd := m.ensureTabLoaded(m.activeTab); cmd != nil {
@@ -419,6 +466,50 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.agents.setResult(msg.Result, msg.Err)
 		return m, nil
 
+	case modelsScanDoneMsg:
+		if msg.Gen != m.gens["models"] {
+			return m, nil
+		}
+		m.agents.setModelResult(msg.Result, msg.Err)
+		return m, nil
+
+	case snapshotsScanDoneMsg:
+		if msg.Gen != m.gens["snapshots"] {
+			return m, nil
+		}
+		m.caches.setSnapshotResult(msg.Result, msg.Err)
+		return m, nil
+
+	case snapshotsThinDoneMsg:
+		m.caches.thinning = false
+		if msg.Err != nil {
+			m.setToast("Snapshot thinning failed: "+msg.Err.Error(), true)
+			return m, nil
+		}
+		if msg.Report.FreedApproxBytes > 0 {
+			m.sessionFreedBytes += int64(msg.Report.FreedApproxBytes)
+		}
+		m.setToast(fmt.Sprintf("Thinned %d Time Machine snapshots (available: %s -> %s).",
+			len(msg.Report.ThinnedSnapshots),
+			format.FormatBytes(int64(msg.Report.Before.AvailBytes)),
+			format.FormatBytes(int64(msg.Report.After.AvailBytes)),
+		), false)
+		return m, m.withVolumeRefresh(m.startSnapshotsScan())
+
+	case projectsScanDoneMsg:
+		if msg.Gen != m.gens["projects"] {
+			return m, nil
+		}
+		m.projects.setResult(msg.Result, msg.Err)
+		return m, nil
+
+	case installersScanDoneMsg:
+		if msg.Gen != m.gens["installers"] {
+			return m, nil
+		}
+		m.installers.setResult(msg.Result, msg.Err)
+		return m, nil
+
 	case deleteDoneMsg:
 		m.deleting = false
 		return m, m.handleDeleteDone(msg)
@@ -483,6 +574,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 
+		if m.activeTab == TabCaches && m.caches.overlayActive() {
+			cmd := m.caches.update(msg, m.bodyHeight(), &m)
+			return m, cmd
+		}
+
 		if m.showHelp {
 			switch msg.String() {
 			case "?", "esc", "q":
@@ -520,6 +616,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, m.switchTab(TabAgents)
 		case "7":
 			return m, m.switchTab(TabDevTools)
+		case "8":
+			return m, m.switchTab(TabProjects)
+		case "9":
+			return m, m.switchTab(TabInstallers)
 		case "tab":
 			return m, m.switchTab((m.activeTab + 1) % tabCount)
 		case "shift+tab":
@@ -542,6 +642,10 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			cmd = m.agents.update(msg, m.bodyHeight(), &m)
 		case TabDevTools:
 			cmd = m.devtools.update(msg, &m)
+		case TabProjects:
+			cmd = m.projects.update(msg, m.bodyHeight(), &m)
+		case TabInstallers:
+			cmd = m.installers.update(msg, m.bodyHeight(), &m)
 		}
 		return m, cmd
 	}
@@ -585,7 +689,7 @@ func (m Model) View() string {
 	case TabExplorer:
 		body = m.explorer.view(w, bodyH, m.spinner)
 	case TabCaches:
-		body = m.caches.view(w, bodyH, m.spinner)
+		body = m.caches.viewWithVolume(w, bodyH, m.spinner, m.volume)
 	case TabLarge:
 		body = m.large.view(w, bodyH, m.spinner)
 	case TabDupes:
@@ -596,6 +700,10 @@ func (m Model) View() string {
 		body = m.agents.view(w, bodyH, m.spinner)
 	case TabDevTools:
 		body = m.devtools.view(w, bodyH, m.spinner)
+	case TabProjects:
+		body = m.projects.view(w, bodyH, m.spinner)
+	case TabInstallers:
+		body = m.installers.view(w, bodyH, m.spinner)
 	}
 
 	out := header + "\n" + body + "\n" + footer
@@ -659,13 +767,18 @@ func (m *Model) renderHeader(width int) string {
 	volText := ""
 	if m.hasVolume && m.volume.TotalBytes > 0 {
 		ratio := float64(m.volume.UsedBytes) / float64(m.volume.TotalBytes)
+		purgeText := ""
+		if m.volume.PurgeableBytes >= 64<<20 {
+			purgeText = fmt.Sprintf(", +%s purgeable", format.FormatBytes(int64(m.volume.PurgeableBytes)))
+		}
 		volText = fmt.Sprintf(
-			"Volume %s: %s %s / %s (%s free)",
+			"Volume %s: %s %s / %s (%s free%s)",
 			format.SanitizeDisplay(m.volume.MountPath),
 			RenderBar(ratio, 12),
 			format.FormatBytes(int64(m.volume.UsedBytes)),
 			format.FormatBytes(int64(m.volume.TotalBytes)),
 			format.FormatBytes(int64(m.volume.AvailBytes)),
+			purgeText,
 		)
 	}
 
@@ -679,18 +792,24 @@ func (m *Model) renderHeader(width int) string {
 	return top + "\n" + tabLine
 }
 
-// renderTabLine renders the tab bar. Compact mode uses short labels for narrow terminals.
+// renderTabLine renders the tab bar. Compact mode uses short labels without horizontal padding for narrow terminals.
 func (m *Model) renderTabLine(compact bool) string {
 	tabs := make([]string, 0, tabCount)
+	activeSt := activeTabStyle
+	inactiveSt := inactiveTabStyle
+	if compact {
+		activeSt = activeSt.Padding(0, 0)
+		inactiveSt = inactiveSt.Padding(0, 0)
+	}
 	for i := TabExplorer; i < tabCount; i++ {
 		label := fmt.Sprintf("[%d] %s", int(i)+1, i.String())
 		if compact {
 			label = fmt.Sprintf("%d %s", int(i)+1, i.ShortString())
 		}
 		if i == m.activeTab {
-			tabs = append(tabs, activeTabStyle.Render(label))
+			tabs = append(tabs, activeSt.Render(label))
 		} else {
-			tabs = append(tabs, inactiveTabStyle.Render(label))
+			tabs = append(tabs, inactiveSt.Render(label))
 		}
 	}
 	return strings.Join(tabs, " ")
@@ -702,7 +821,11 @@ func (m *Model) renderFooter(width int) string {
 	case TabExplorer:
 		hints = "Enter/l: open | Backspace/h: up | Space: select | /: filter | s: sort | a: size | m: layout | d: Trash | D: Permanent | ?: help"
 	case TabCaches:
-		hints = "Space: select | S: select SAFE | Enter: inspect | x: tool command | d: Trash | D: Permanent | r: rescan | ?: help"
+		if m.caches.showSnapshots {
+			hints = "v: caches | ↑/↓: move | T: thin Time Machine snapshots (10 GiB) | r: rescan | ?: help"
+		} else {
+			hints = "v: snapshots | Space: select | S: select SAFE | Enter: inspect | x: tool command | d: Trash | D: Permanent | r: rescan"
+		}
 	case TabLarge:
 		hints = "[/]: min size | t: min age | s: sort | a: size | Space: select | o: Finder | d: Trash | D: Permanent | ?: help"
 	case TabDupes:
@@ -710,9 +833,17 @@ func (m *Model) renderFooter(width int) string {
 	case TabApps:
 		hints = "v: apps/orphans | Enter/l: artifacts | Space: toggle | c: data only | d: Trash | D: Permanent | r: rescan | ?: help"
 	case TabAgents:
-		hints = "Enter/l: items | Space: toggle | S: SAFE | t: age | f: kind | s: sort | o: Finder | d: Trash | D: Permanent | r: rescan | ?: help"
+		if m.agents.showModels {
+			hints = "v: agents | Enter/l: models | Space: toggle | t: age | s: sort | o: Finder | d: Trash | D: Permanent | r: rescan"
+		} else {
+			hints = "v: models | Enter/l: items | Space: toggle | S: SAFE | t: age | f: kind | s: sort | o: Finder | d: Trash | D: Permanent | r: rescan"
+		}
 	case TabDevTools:
 		hints = "Space: select | O: SAFE optimize | S: SAFE | u: clear | f: filter | Enter: run | r: refresh | ?: help"
+	case TabProjects:
+		hints = "Space: select | S: SAFE stale | f: profile | t: age | s: sort | o: Finder | d: Trash | D: Permanent | r: rescan | ?: help"
+	case TabInstallers:
+		hints = "Space: select | S: stale | f: kind | t: age | s: sort | o: Finder | d: Trash | D: Permanent | r: rescan | ?: help"
 	}
 
 	statusLine := mutedStyle.Render("Press ? for shortcuts, q to quit.")
@@ -793,6 +924,14 @@ func (m *Model) ensureTabLoaded(tab Tab) tea.Cmd {
 		if !m.caches.loaded && !m.caches.scanning {
 			return m.startCachesScan()
 		}
+	case TabProjects:
+		if !m.projects.loaded && !m.projects.scanning {
+			return m.startProjectsScan()
+		}
+	case TabInstallers:
+		if !m.installers.loaded && !m.installers.scanning {
+			return m.startInstallersScan()
+		}
 	}
 	return nil
 }
@@ -815,7 +954,17 @@ func (m *Model) cancelAll() {
 }
 
 func (m *Model) anyScanning() bool {
-	return m.explorer.scanning || m.caches.scanning || m.large.scanning || m.dupes.scanning || m.apps.scanning || m.agents.scanning
+	return m.explorer.scanning ||
+		m.caches.scanning ||
+		m.caches.snapScanning ||
+		m.caches.thinning ||
+		m.large.scanning ||
+		m.dupes.scanning ||
+		m.apps.scanning ||
+		m.agents.scanning ||
+		m.agents.modelScanning ||
+		m.projects.scanning ||
+		m.installers.scanning
 }
 
 func (m *Model) startExplorerScan() tea.Cmd {
@@ -843,8 +992,9 @@ func (m *Model) startCachesScan() tea.Cmd {
 	m.caches.scanning = true
 	m.caches.scanErr = ""
 	home := m.cfg.HomeDir
+	checker := m.cfg.ActiveCheck
 	return func() tea.Msg {
-		targets, err := caches.Scan(ctx, home)
+		targets, err := caches.ScanWithChecker(ctx, home, checker)
 		return cachesScanDoneMsg{Targets: targets, Err: err, Gen: gen}
 	}
 }
@@ -908,6 +1058,65 @@ func (m *Model) startAgentsScan() tea.Cmd {
 	return func() tea.Msg {
 		res, err := agents.Scan(ctx, agents.ScanOptions{HomeDir: home})
 		return agentsScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+}
+
+func (m *Model) startModelsScan() tea.Cmd {
+	ctx, gen := m.nextContext("models")
+	m.agents.modelScanning = true
+	m.agents.modelErr = ""
+	home := m.cfg.HomeDir
+	return func() tea.Msg {
+		res, err := models.Scan(ctx, models.ScanOptions{HomeDir: home})
+		return modelsScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+}
+
+func (m *Model) startSnapshotsScan() tea.Cmd {
+	ctx, gen := m.nextContext("snapshots")
+	m.caches.snapScanning = true
+	m.caches.snapErr = ""
+	runner := m.cfg.SnapshotRunner
+	volPath := m.cfg.VolumePath
+	return func() tea.Msg {
+		res, err := snapshots.Scan(ctx, runner, volPath)
+		return snapshotsScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+}
+
+func (m *Model) startSnapshotsThin() tea.Cmd {
+	ctx, _ := m.nextContext("snapshots-thin")
+	runner := m.cfg.SnapshotRunner
+	volPath := m.cfg.VolumePath
+	return func() tea.Msg {
+		rep, err := snapshots.Thin(ctx, runner, snapshots.ThinOptions{
+			MountPoint: volPath,
+			Bytes:      10 * 1024 * 1024 * 1024,
+			Urgency:    4,
+		})
+		return snapshotsThinDoneMsg{Report: rep, Err: err}
+	}
+}
+
+func (m *Model) startProjectsScan() tea.Cmd {
+	ctx, gen := m.nextContext("projects")
+	m.projects.scanning = true
+	m.projects.scanErr = ""
+	home := m.cfg.HomeDir
+	return func() tea.Msg {
+		res, err := projects.Scan(ctx, projects.ScanOptions{HomeDir: home})
+		return projectsScanDoneMsg{Result: res, Err: err, Gen: gen}
+	}
+}
+
+func (m *Model) startInstallersScan() tea.Cmd {
+	ctx, gen := m.nextContext("installers")
+	m.installers.scanning = true
+	m.installers.scanErr = ""
+	home := m.cfg.HomeDir
+	return func() tea.Msg {
+		res, err := installers.Scan(ctx, installers.ScanOptions{HomeDir: home})
+		return installersScanDoneMsg{Result: res, Err: err, Gen: gen}
 	}
 }
 
@@ -983,6 +1192,12 @@ func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
 		m.apps.applyDelete(msg.Succeeded)
 	case "agents":
 		m.agents.applyDelete(msg.Succeeded)
+	case "models":
+		m.agents.applyModelsDelete(msg.Succeeded)
+	case "projects":
+		m.projects.applyDelete(msg.Succeeded)
+	case "installers":
+		m.installers.applyDelete(msg.Succeeded)
 	}
 
 	actionVerb := "Moved"
@@ -1000,7 +1215,7 @@ func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
 		m.setToast(fmt.Sprintf("%s %d items (%s) %s.", actionVerb, len(msg.Succeeded), format.FormatBytes(msg.FreedBytes), suffix), false)
 	}
 
-	cmds := []tea.Cmd{fetchVolumeCmd(m.cfg.VolumePath)}
+	cmds := []tea.Cmd{fetchVolumeCmd(m.cfg.VolumePath, m.cfg.SnapshotRunner)}
 	if msg.ActionTag == "caches" || msg.ActionTag == "caches-children" {
 		if !m.cfg.DisableAutoScan {
 			cmds = append(cmds, m.startCachesScan())
@@ -1009,6 +1224,11 @@ func (m *Model) handleDeleteDone(msg deleteDoneMsg) tea.Cmd {
 	if msg.ActionTag == "agents" {
 		if !m.cfg.DisableAutoScan {
 			cmds = append(cmds, m.startAgentsScan())
+		}
+	}
+	if msg.ActionTag == "models" {
+		if !m.cfg.DisableAutoScan {
+			cmds = append(cmds, m.startModelsScan())
 		}
 	}
 	return tea.Batch(cmds...)
@@ -1048,6 +1268,7 @@ func (m *Model) startDevtoolsRun(queue []devtools.Status) tea.Cmd {
 	tracker := m.devTracker
 	home := m.cfg.HomeDir
 	resolver := *m.cfg.DevResolver
+	checker := m.cfg.ActiveCheck
 	cmds := append([]devtools.Status(nil), queue...)
 
 	m.devtools.phase = devPhaseRunning
@@ -1056,10 +1277,11 @@ func (m *Model) startDevtoolsRun(queue []devtools.Status) tea.Cmd {
 
 	run := func() tea.Msg {
 		report, err := devtools.Run(ctx, cmds, devtools.RunOptions{
-			HomeDir:    home,
-			Resolver:   resolver,
-			Measure:    true,
-			ProgressFn: tracker.Set,
+			HomeDir:     home,
+			Resolver:    resolver,
+			Measure:     true,
+			ProgressFn:  tracker.Set,
+			ActiveCheck: checker,
 		})
 		return devtoolsDoneMsg{Report: report, Err: err}
 	}
@@ -1079,17 +1301,19 @@ func (m *Model) handleDevtoolsDone(msg devtoolsDoneMsg) tea.Cmd {
 	m.devtools.queue = nil
 	m.devtools.selected = make(map[string]bool)
 
-	ok := len(msg.Report.Results) - msg.Report.Failed
+	ok := len(msg.Report.Results) - msg.Report.Failed - msg.Report.Skipped
 	switch {
 	case msg.Err != nil:
 		m.setToast(fmt.Sprintf("Dev tool run stopped after %d commands: %s", len(msg.Report.Results), msg.Err.Error()), true)
 	case msg.Report.Failed > 0:
-		m.setToast(fmt.Sprintf("Ran %d dev tool commands (%s freed). Failed: %d", ok, format.FormatBytes(msg.Report.FreedBytes), msg.Report.Failed), true)
+		m.setToast(fmt.Sprintf("Ran %d dev tool commands (%s freed). Skipped: %d, Failed: %d", ok, format.FormatBytes(msg.Report.FreedBytes), msg.Report.Skipped, msg.Report.Failed), true)
+	case msg.Report.Skipped > 0:
+		m.setToast(fmt.Sprintf("Ran %d dev tool commands (%s freed). Skipped: %d", ok, format.FormatBytes(msg.Report.FreedBytes), msg.Report.Skipped), false)
 	default:
 		m.setToast(fmt.Sprintf("Ran %d dev tool commands (%s freed).", ok, format.FormatBytes(msg.Report.FreedBytes)), false)
 	}
 
-	cmds := []tea.Cmd{fetchVolumeCmd(m.cfg.VolumePath)}
+	cmds := []tea.Cmd{fetchVolumeCmd(m.cfg.VolumePath, m.cfg.SnapshotRunner)}
 	if !m.cfg.DisableAutoScan {
 		cmds = append(cmds, m.startCachesScan())
 	}
@@ -1115,16 +1339,27 @@ func removeNodeByPath(root *scanner.Node, targetPath string) bool {
 
 // withVolumeRefresh batches a volume space lookup with cmd.
 func (m *Model) withVolumeRefresh(cmd tea.Cmd) tea.Cmd {
-	volCmd := fetchVolumeCmd(m.cfg.VolumePath)
+	volCmd := fetchVolumeCmd(m.cfg.VolumePath, m.cfg.SnapshotRunner)
 	if cmd == nil {
 		return volCmd
 	}
 	return tea.Batch(cmd, volCmd)
 }
 
-func fetchVolumeCmd(path string) tea.Cmd {
+func fetchVolumeCmd(path string, runner snapshots.Runner) tea.Cmd {
 	return func() tea.Msg {
 		stats, err := fsutil.VolumeInfo(path)
+		if err == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			if runner != nil {
+				if p, perr := runner.PurgeableSpace(ctx, path); perr == nil {
+					stats.PurgeableBytes = p
+				}
+			} else if p, perr := fsutil.PurgeableSpace(ctx, path); perr == nil {
+				stats.PurgeableBytes = p
+			}
+		}
 		return volumeInfoMsg{Stats: stats, Err: err}
 	}
 }

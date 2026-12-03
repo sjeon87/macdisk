@@ -206,17 +206,24 @@ func TestTUIDevtoolsTabKeysAndRefresh(t *testing.T) {
 	if m.devtools.installedCount() != 3 {
 		t.Fatalf("installed = %d, want 3 Homebrew commands", m.devtools.installedCount())
 	}
-	// Tab wraps from Dev Tools to Explorer, and Shift+Tab wraps back.
+	// Tab advances to Projects, wraps from Installers to Explorer, and Shift+Tab wraps back.
+	next, _ = m.Update(keyType(tea.KeyTab))
+	m = next.(Model)
+	if m.activeTab != TabProjects {
+		t.Fatalf("Tab from Dev Tools went to %s", m.activeTab)
+	}
+	m.activeTab = TabInstallers
 	next, _ = m.Update(keyType(tea.KeyTab))
 	m = next.(Model)
 	if m.activeTab != TabExplorer {
-		t.Fatalf("Tab from Dev Tools went to %s", m.activeTab)
+		t.Fatalf("Tab from Installers went to %s", m.activeTab)
 	}
 	next, _ = m.Update(keyType(tea.KeyShiftTab))
 	m = next.(Model)
-	if m.activeTab != TabDevTools {
+	if m.activeTab != TabInstallers {
 		t.Fatalf("Shift+Tab from Explorer went to %s", m.activeTab)
 	}
+	m.activeTab = TabDevTools
 
 	// S selects every installed safe command. u clears.
 	next, _ = m.Update(keyRune('S'))

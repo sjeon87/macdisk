@@ -143,3 +143,108 @@ func TestCleanTrashRequiresPermanent(t *testing.T) {
 		t.Fatalf("unexpected permanent clean report: %+v, backend=%+v", rep, backend)
 	}
 }
+
+type mockActiveChecker struct {
+	procs map[string]bool
+	locks map[string]string
+}
+
+func (m mockActiveChecker) ActiveProcess(names []string) (string, bool) {
+	for _, n := range names {
+		if m.procs[n] {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+func (m mockActiveChecker) ActiveBrowserLock(dir string) (bool, string) {
+	if reason, ok := m.locks[dir]; ok {
+		return true, reason
+	}
+	return false, ""
+}
+
+func TestScanAndCleanSkipsActiveTargetsAndBrowsers(t *testing.T) {
+	home := t.TempDir()
+	pnpmDir := filepath.Join(home, "Library", "Caches", "pnpm")
+	chromeCache := filepath.Join(home, "Library", "Caches", "Google")
+	chromeSupport := filepath.Join(home, "Library", "Application Support", "Google", "Chrome")
+	safariCache := filepath.Join(home, "Library", "Caches", "Safari")
+	otherCache := filepath.Join(home, "Library", "Caches", "com.example.Idle")
+
+	for _, d := range []string{pnpmDir, chromeCache, chromeSupport, safariCache, otherCache} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, f := range []string{
+		filepath.Join(pnpmDir, "dlx.tgz"),
+		filepath.Join(chromeCache, "cache.bin"),
+		filepath.Join(safariCache, "cache.bin"),
+		filepath.Join(otherCache, "idle.bin"),
+	} {
+		if err := os.WriteFile(f, make([]byte, 8192), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	checker := mockActiveChecker{
+		procs: map[string]bool{"pnpm": true, "Safari": true},
+		locks: map[string]string{chromeSupport: "browser process 42 is active"},
+	}
+
+	targets, err := ScanWithChecker(context.Background(), home, checker)
+	if err != nil {
+		t.Fatalf("ScanWithChecker failed: %v", err)
+	}
+	pnpmTarget, ok := findTarget(targets, "pnpm-cache")
+	if !ok || pnpmTarget.ActiveWarning == "" {
+		t.Fatalf("expected ActiveWarning on pnpm-cache, got %+v", pnpmTarget)
+	}
+	ucTarget, ok := findTarget(targets, "user-caches")
+	if !ok || ucTarget.ActiveWarning == "" {
+		t.Fatalf("expected ActiveWarning on user-caches, got %+v", ucTarget)
+	}
+
+	backend := &mockBackend{}
+	deleter := fsutil.NewSafeDeleter(backend, home, "")
+
+	rep, err := Clean(context.Background(), deleter, []CacheTarget{pnpmTarget, ucTarget}, CleanOptions{
+		Mode:        fsutil.ModeTrash,
+		ActiveCheck: checker,
+		HomeDir:     home,
+	})
+	if err != nil {
+		t.Fatalf("Clean failed: %v", err)
+	}
+	if rep.Failed != 0 || rep.Skipped != 3 {
+		t.Fatalf("expected Failed=0, Skipped=3 (pnpm, chrome, safari), got %+v", rep)
+	}
+	if _, err := os.Stat(filepath.Join(pnpmDir, "dlx.tgz")); err != nil {
+		t.Fatalf("active pnpm cache was removed: %v", err)
+	}
+	if _, err := os.Stat(chromeCache); err != nil {
+		t.Fatalf("active Chrome cache was removed: %v", err)
+	}
+	if _, err := os.Stat(safariCache); err != nil {
+		t.Fatalf("active Safari cache was removed: %v", err)
+	}
+	if _, err := os.Stat(otherCache); !os.IsNotExist(err) {
+		t.Fatalf("idle cache was not cleaned")
+	}
+
+	// AllowActive overrides the guard.
+	rep2, err := Clean(context.Background(), deleter, []CacheTarget{pnpmTarget}, CleanOptions{
+		Mode:        fsutil.ModeTrash,
+		ActiveCheck: checker,
+		AllowActive: true,
+		HomeDir:     home,
+	})
+	if err != nil || rep2.Skipped != 0 || rep2.Failed != 0 {
+		t.Fatalf("AllowActive clean failed: rep=%+v err=%v", rep2, err)
+	}
+	if _, err := os.Stat(filepath.Join(pnpmDir, "dlx.tgz")); !os.IsNotExist(err) {
+		t.Fatalf("AllowActive did not remove pnpm cache")
+	}
+}

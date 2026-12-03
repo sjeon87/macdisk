@@ -38,6 +38,7 @@ type ScanResult struct {
 	TotalFiles       int64
 	TotalDirs        int64
 	PermissionErrors int64
+	DatalessFiles    int64
 	Duration         time.Duration
 	Canceled         bool
 }
@@ -45,6 +46,11 @@ type ScanResult struct {
 type inodeKey struct {
 	Dev uint64
 	Ino uint64
+}
+
+type cloneKey struct {
+	Dev     uint64
+	CloneID uint64
 }
 
 var apfsSkipPaths = map[string]struct{}{
@@ -148,10 +154,16 @@ func Scan(ctx context.Context, rootPath string, opts ScanOptions) (*ScanResult, 
 		root.AllocatedBytes = rootMeta.AllocatedBytes
 		root.ApparentBytes = rootMeta.ApparentBytes
 		root.FileCount = 1
+		root.IsDataless = rootMeta.IsDataless
+		var dataless int64
+		if rootMeta.IsDataless {
+			dataless = 1
+		}
 		return &ScanResult{
-			Root:       root,
-			TotalFiles: 1,
-			Duration:   time.Since(start),
+			Root:          root,
+			TotalFiles:    1,
+			DatalessFiles: dataless,
+			Duration:      time.Since(start),
 		}, nil
 	}
 
@@ -175,12 +187,14 @@ func Scan(ctx context.Context, rootPath string, opts ScanOptions) (*ScanResult, 
 	var totalDirs atomic.Int64
 	var totalBytes atomic.Int64
 	var permErrors atomic.Int64
+	var datalessFiles atomic.Int64
 	var lastReportUnix atomic.Int64
 
 	totalDirs.Store(1)
 
 	var inodeMu sync.Mutex
 	seenInodes := make(map[inodeKey]struct{})
+	seenClones := make(map[cloneKey]struct{})
 
 	q := newDirQueue()
 	stopCancel := context.AfterFunc(ctx, q.close)
@@ -210,10 +224,12 @@ func Scan(ctx context.Context, rootPath string, opts ScanOptions) (*ScanResult, 
 					q,
 					&inodeMu,
 					seenInodes,
+					seenClones,
 					&totalFiles,
 					&totalDirs,
 					&totalBytes,
 					&permErrors,
+					&datalessFiles,
 				)
 				q.done()
 
@@ -252,6 +268,7 @@ func Scan(ctx context.Context, rootPath string, opts ScanOptions) (*ScanResult, 
 		TotalFiles:       totalFiles.Load(),
 		TotalDirs:        totalDirs.Load(),
 		PermissionErrors: permErrors.Load(),
+		DatalessFiles:    datalessFiles.Load(),
 		Duration:         time.Since(start),
 		Canceled:         canceled,
 	}, nil
@@ -266,10 +283,12 @@ func scanDirectory(
 	q *dirQueue,
 	inodeMu *sync.Mutex,
 	seenInodes map[inodeKey]struct{},
+	seenClones map[cloneKey]struct{},
 	totalFiles *atomic.Int64,
 	totalDirs *atomic.Int64,
 	totalBytes *atomic.Int64,
 	permErrors *atomic.Int64,
+	datalessFiles *atomic.Int64,
 ) {
 	entries, err := os.ReadDir(dir.Path)
 	if err != nil {
@@ -337,6 +356,18 @@ func scanDirectory(
 			}
 			inodeMu.Unlock()
 		}
+		if alloc > 0 {
+			if cloneID, sharesAll, ok := fsutil.CloneIdentity(childPath); ok && sharesAll && cloneID != 0 {
+				ck := cloneKey{Dev: meta.Dev, CloneID: cloneID}
+				inodeMu.Lock()
+				if _, exists := seenClones[ck]; exists {
+					alloc = 0
+				} else {
+					seenClones[ck] = struct{}{}
+				}
+				inodeMu.Unlock()
+			}
+		}
 
 		child := &Node{
 			Name:           entry.Name(),
@@ -349,10 +380,14 @@ func scanDirectory(
 			ModTime:        meta.ModTime,
 			Dev:            meta.Dev,
 			Ino:            meta.Ino,
+			IsDataless:     meta.IsDataless,
 		}
 		children = append(children, child)
 		totalFiles.Add(1)
 		totalBytes.Add(alloc)
+		if meta.IsDataless {
+			datalessFiles.Add(1)
+		}
 	}
 
 	dir.Children = children

@@ -46,6 +46,7 @@ type Node struct {
 	ModTime        time.Time
 	Dev            uint64
 	Ino            uint64
+	IsDataless     bool
 }
 
 // Size returns allocated bytes or apparent bytes when useApparent is true.

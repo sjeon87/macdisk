@@ -11,6 +11,7 @@ import (
 	"github.com/jeon/macdisk/internal/agents"
 	"github.com/jeon/macdisk/internal/caches"
 	"github.com/jeon/macdisk/internal/format"
+	"github.com/jeon/macdisk/internal/projects"
 	"github.com/jeon/macdisk/internal/treemap"
 )
 
@@ -161,6 +162,42 @@ func RenderAgentSafetyBadge(level agents.SafetyLevel, selected bool) string {
 			st = st.Background(colorSelectedBg)
 		}
 		return st.Render("[ACTIVE] ")
+	default:
+		st := mutedStyle
+		if selected {
+			st = st.Bold(true).Background(colorSelectedBg)
+		}
+		return st.Render("[OTHER]  ")
+	}
+}
+
+// RenderProjectSafetyBadge renders a project artifact safety badge with optional selection background.
+func RenderProjectSafetyBadge(level projects.SafetyLevel, selected bool) string {
+	switch level {
+	case projects.SafetySafe:
+		st := badgeSafeStyle
+		if selected {
+			st = st.Background(colorSelectedBg)
+		}
+		return st.Render("[SAFE]   ")
+	case projects.SafetyCaution:
+		st := badgeCautionStyle
+		if selected {
+			st = st.Background(colorSelectedBg)
+		}
+		return st.Render("[CAUTION]")
+	case projects.SafetyActive:
+		st := badgeTrashStyle
+		if selected {
+			st = st.Background(colorSelectedBg)
+		}
+		return st.Render("[ACTIVE] ")
+	case projects.SafetyProtected:
+		st := badgeTrashStyle
+		if selected {
+			st = st.Background(colorSelectedBg)
+		}
+		return st.Render("[PROTECT]")
 	default:
 		st := mutedStyle
 		if selected {

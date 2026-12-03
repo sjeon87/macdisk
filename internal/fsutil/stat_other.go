@@ -20,6 +20,7 @@ type FileMeta struct {
 	IsDir          bool
 	IsSymlink      bool
 	IsRegular      bool
+	IsDataless     bool
 }
 
 // Lstat reads file metadata for path without following symbolic links.

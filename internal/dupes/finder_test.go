@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/jeon/macdisk/internal/scanner"
 )
 
 func TestFindDuplicatesPartialAndFullHash(t *testing.T) {
@@ -102,5 +104,41 @@ func TestFindDuplicatesZeroFilledDifferentSizes(t *testing.T) {
 	}
 	if res.TotalReclaimable != 32*1024+64*1024 {
 		t.Fatalf("TotalReclaimable = %d, want %d", res.TotalReclaimable, 32*1024+64*1024)
+	}
+}
+
+func TestFindDuplicatesSkipsDatalessFiles(t *testing.T) {
+	now := time.Now()
+	root := &scanner.Node{
+		Name:  "root",
+		Path:  "/nonexistent",
+		IsDir: true,
+		Children: []*scanner.Node{
+			{
+				Name:          "cloud_a.bin",
+				Path:          "/nonexistent/cloud_a.bin",
+				ApparentBytes: 64 * 1024,
+				ModTime:       now,
+				IsDataless:    true,
+			},
+			{
+				Name:          "cloud_b.bin",
+				Path:          "/nonexistent/cloud_b.bin",
+				ApparentBytes: 64 * 1024,
+				ModTime:       now,
+				IsDataless:    true,
+			},
+		},
+	}
+
+	res, err := FindFromTree(context.Background(), root, Options{MinSize: 1024})
+	if err != nil {
+		t.Fatalf("FindFromTree failed: %v", err)
+	}
+	if res.SkippedDataless != 2 {
+		t.Fatalf("SkippedDataless = %d, want 2", res.SkippedDataless)
+	}
+	if res.TotalFilesScanned != 0 || len(res.Groups) != 0 {
+		t.Fatalf("expected 0 scanned candidates and 0 groups for dataless files: %+v", res)
 	}
 }

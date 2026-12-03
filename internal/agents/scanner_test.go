@@ -51,7 +51,7 @@ func findAgent(res *ScanResult, id string) (AgentSummary, bool) {
 
 func TestScanAndCleanAgents(t *testing.T) {
 	home := t.TempDir()
-	now := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	oldTime := now.Add(-45 * 24 * time.Hour)
 	recentTime := now.Add(-10 * time.Minute)
 
@@ -76,6 +76,9 @@ func TestScanAndCleanAgents(t *testing.T) {
 	writeSizedFile(t, filepath.Join(agRoot, "conversations", oldUUID+".db"), 16384, oldTime)
 	writeSizedFile(t, filepath.Join(agRoot, "conversations", oldUUID+".db-wal"), 4096, oldTime)
 	writeSizedFile(t, filepath.Join(agRoot, "brain", oldUUID, "task.md"), 8192, oldTime)
+	if err := os.Chtimes(filepath.Join(agRoot, "brain", oldUUID), oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
 	writeSizedFile(t, filepath.Join(agRoot, "conversation_summaries.db"), 8192, oldTime)
 
 	// Hermes fixtures: sessions.json preserved, request_dump cleanable, cache cleanable, state.db protected.

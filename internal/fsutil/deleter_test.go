@@ -60,6 +60,28 @@ func TestSafeDeleterValidateTarget(t *testing.T) {
 		{filepath.Join(home, ".Trash"), ModeTrash},
 		{filepath.Join(home, ".Trash"), ModePermanent},
 		{filepath.Join(home, ".Trash", "old.zip"), ModeTrash},
+		{filepath.Join(home, ".ssh", "id_ed25519"), ModeTrash},
+		{filepath.Join(home, ".gnupg", "pubring.kbx"), ModePermanent},
+		{filepath.Join(home, ".aws", "credentials"), ModeTrash},
+		{filepath.Join(home, ".kube", "config"), ModeTrash},
+		{filepath.Join(home, "Library", "Keychains", "login.keychain-db"), ModePermanent},
+		{filepath.Join(home, "proj", ".env"), ModeTrash},
+		{filepath.Join(home, "proj", ".env.local"), ModeTrash},
+		{filepath.Join(home, "proj", ".env.production"), ModeTrash},
+		{filepath.Join(home, "proj", ".env.development"), ModeTrash},
+		{filepath.Join(home, "proj", ".env.staging"), ModeTrash},
+		{filepath.Join(home, "proj", ".npmrc"), ModeTrash},
+		{filepath.Join(home, "proj", ".yarnrc"), ModeTrash},
+		{filepath.Join(home, "proj", ".yarnrc.yml"), ModeTrash},
+		{filepath.Join(home, "proj", ".pypirc"), ModeTrash},
+		{filepath.Join(home, "proj", ".netrc"), ModeTrash},
+		{filepath.Join(home, "Library", "Application Support", "com.apple.sharedfilelist", "com.apple.LSSharedFileList.FavoriteItems.sfl3"), ModeTrash},
+		{filepath.Join(home, "Library", "Application Support", "com.apple.sharedfilelist", "FavoriteItems.sfl4"), ModePermanent},
+		{filepath.Join(home, "proj", ".vscode", "settings.json"), ModeTrash},
+		{filepath.Join(home, "proj", ".idea"), ModeTrash},
+		{filepath.Join(home, "proj", ".zed", "settings.json"), ModeTrash},
+		{filepath.Join(home, "proj", ".git"), ModeTrash},
+		{filepath.Join(home, "proj", ".git", "HEAD"), ModePermanent},
 	}
 
 	for _, tc := range blocked {
@@ -74,6 +96,12 @@ func TestSafeDeleterValidateTarget(t *testing.T) {
 	}{
 		{filepath.Join(home, "Library", "Caches", "demo.app"), ModeTrash},
 		{filepath.Join(home, ".Trash", "old.zip"), ModePermanent},
+		{filepath.Join(home, ".Trash", ".env"), ModePermanent},
+		{filepath.Join(home, ".Trash", "old-repo", ".git"), ModePermanent},
+		{filepath.Join(home, "proj", ".env.example"), ModeTrash},
+		{filepath.Join(home, "proj", ".env.sample"), ModeTrash},
+		{filepath.Join(home, "proj", ".env.template"), ModeTrash},
+		{filepath.Join(home, "proj", "node_modules"), ModeTrash},
 	}
 
 	for _, tc := range allowed {

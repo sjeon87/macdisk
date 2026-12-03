@@ -6,19 +6,22 @@
 
 ## Features
 
-- **Explorer and Squarified Treemap**: Scans directory trees in parallel with APFS block accounting and hardlink deduplication. Displays a folder list alongside a proportional treemap.
-- **Mac and Developer Cache Cleaner**: Scans Xcode, Homebrew, npm, pnpm, Yarn, Bun, pip, uv, PDM, Pipenv, Cargo, Go, Gradle, CocoaPods, Playwright, Dart pub, ccache, Lima, and Colima caches. Also scans User Logs, User Caches, and Trash without duplicate counts.
-- **Large and Old File Finder**: Filters files by minimum size and age. Ranks files by size, age, or stale score.
-- **Duplicate File Finder**: Compares files through a four-stage pipeline (file size, partial hash, and full SHA-256 hash). Skips hardlinks and symlinks.
+- **Explorer and Squarified Treemap**: Scans directory trees in parallel with APFS block accounting, hardlink deduplication, and APFS clone deduplication. Skips offloaded iCloud placeholders (`SF_DATALESS`) without downloading them. Displays a folder list alongside a proportional treemap.
+- **Mac and Developer Cache Cleaner**: Scans Xcode, Homebrew, npm, pnpm, Yarn, Bun, pip, uv, PDM, and Pipenv caches. Scans Cargo, Go, Gradle, CocoaPods, Playwright, Dart pub, ccache, Lima, and Colima caches. Also scans User Logs, User Caches, and Trash without duplicate counts. Checks active owner processes and Chromium `SingletonLock` files before cleaning. Includes an APFS Snapshots & Purgeable Space sub-view (`v`).
+- **Large and Old File Finder**: Filters files by minimum size and age. Ranks files by size, age, or stale score. Skips offloaded iCloud placeholders by default.
+- **Duplicate File Finder**: Compares files through a four-stage pipeline (file size, partial hash, and full SHA-256 hash). Skips hardlinks, symlinks, and offloaded iCloud placeholders.
 - **App Uninstaller and Leftover Cleaner**: Reads `Info.plist` files to link `/Applications` and `~/Applications` bundles with `~/Library` data. Identifies orphaned reverse-DNS folders from deleted apps.
-- **AI Agent Session Analyzer and Cleaner**: Inspects Codex, Antigravity, Gemini CLI, Hermes, Claude Code, OpenCode, Windsurf, Cursor, Claude Desktop, Copilot, and Pi directories. Separates cleanable sessions, caches, logs, and snapshots from protected databases and config files.
-- **Dev Tools Tab**: Runs the built-in optimize and prune commands of developer tools. The catalog has 38 commands in four groups:
+- **AI Agent Session Analyzer and Local Models**: Inspects Codex, Antigravity, Gemini CLI, Hermes, Claude Code, OpenCode, Windsurf, Cursor, Claude Desktop, Copilot, and Pi directories. Separates cleanable sessions, caches, logs, and snapshots from protected databases and config files. Press `v` to inspect local AI and LLM model weights across Ollama, Hugging Face, LM Studio, MLX, and PyTorch Hub. Also inspects vLLM and Whisper stores with shared-blob protection for Ollama.
+- **Dev Tools Tab**: Runs the built-in optimize and prune commands of developer tools and skips active owner tools unless allowed. The catalog has 38 commands in four groups:
   - Package managers: Homebrew, npm, pnpm, Yarn, Bun, pip, uv, PDM, Pipenv, Conda (also Mamba and Micromamba), RubyGems, Composer, CocoaPods, mise, and Nix.
   - Languages and build tools: Go, Cargo, Deno, Flutter and Dart, Gradle, ccache, and Playwright.
   - Containers and VMs: Docker, Podman, Lima, and Colima.
   - Apple developer tools: Xcode simulators.
 
   Each tool knows its own cache layout. For example, `pnpm store prune` removes only packages that no project uses. macdisk measures the linked cache folders before and after each command.
+- **Project Build and Dependency Cleaner**: Scans workspace folders across 19 ecosystem profiles (`node`, `python`, `rust`, `swift`, `java`, `android`, `dart`, `dotnet`, `cpp`, `php`, `elixir`, `scala`, `haskell`, `zig`, `unity`, `unreal`, `godot`, `terraform`, and `go`) using project-marker validation. Protects workspaces modified in the last 7 days and folders that hold nested `.git` repositories or key files.
+- **Forgotten Installer Finder**: Scans Downloads, Desktop, Documents, Homebrew downloads, Mail Downloads, iCloud Downloads, and Telegram Desktop for `.dmg`, `.pkg`, `.mpkg`, `.iso`, `.xip`, and installer `.zip` archives without extracting them.
+- **APFS Snapshots and Purgeable Space**: Queries macOS purgeable capacity, lists local Time Machine and third-party APFS snapshots, and runs bounded `tmutil thinlocalsnapshots` cleanup.
 
 ## Build and Install
 
@@ -48,7 +51,7 @@ Launch the interactive TUI with `./bin/macdisk` or `./bin/macdisk [path]`.
 
 | Key | Scope | Action |
 |---|---|---|
-| `1`..`7` | Global | Switch to Explorer, Caches, Large, Duplicates, Apps, Agents, or Dev Tools |
+| `1`..`9` | Global | Switch to Explorer, Caches, Large, Duplicates, Apps, Agents, Dev Tools, Projects, or Installers |
 | `Tab` / `Shift+Tab` | Global | Cycle through tabs |
 | `?` | Global | Toggle help overlay |
 | `q` / `Ctrl+C` | Global | Cancel active scans and quit |
@@ -59,19 +62,20 @@ Launch the interactive TUI with `./bin/macdisk` or `./bin/macdisk [path]`.
 | `u` | All Tabs | Clear selection |
 | `/` | Explorer | Filter entries by name |
 | `s` / `a` / `m` | Explorer | Cycle sort, size mode, or treemap layout |
-| `S` | Caches / Agents | Select all `SAFE` targets or agent items |
-| `[` / `]` / `t` | Large / Dupes / Agents | Adjust minimum size or age filter |
-| `f` | Agents | Cycle kind filter (`All`, `Sessions`, `Caches & Logs`, `Snapshots`) |
+| `v` | Caches / Agents / Apps | Switch sub-view (Snapshots, Local AI Models, or Orphans) |
+| `T` | Caches (Snapshots) | Thin local Time Machine snapshots |
+| `S` | Caches / Agents / Projects / Installers | Select safe targets, stale project folders, or stale installers |
+| `[` / `]` / `t` | Large / Dupes / Agents / Projects / Installers | Adjust minimum size or age filter |
+| `f` | Agents / Dev Tools / Projects / Installers | Cycle kind or profile filter |
 | `x` | Caches | Go to the Dev Tools tab. The cursor goes to the command for the current cache target. |
 | `O` / `S` | Dev Tools | Select all `SAFE` optimize commands, or all `SAFE` commands |
-| `f` / `r` | Dev Tools | Cycle filter (`All`, `Ready`, `Optimize`, `Purge`), or find the tools again |
+| `r` | All Tabs | Rescan active view |
 | `Enter` / `Esc` | Dev Tools | Confirm and run selected commands. `Esc` cancels a running command. |
 | `k` / `K` | Duplicates | Mark all copies except oldest or newest |
-| `v` / `c` | Apps | Switch apps or orphans, or select Library data only |
-| `o` | Explorer / Large / Dupes / Agents | Reveal item in Finder |
+| `c` | Apps | Select Library data only |
+| `o` | Explorer / Large / Dupes / Agents / Projects / Installers | Reveal item in Finder |
 | `d` | All Tabs | Move selected items to Trash |
 | `D` | All Tabs | Delete selected items permanently |
-| `r` | All Tabs | Rescan active view |
 
 ## CLI Commands
 
@@ -114,6 +118,23 @@ Run `./bin/macdisk --help` to inspect all options.
 ./bin/macdisk devtools run brew-cleanup pnpm-store-prune
 ./bin/macdisk devtools run --safe --yes --json
 
+# Find and clean project-local build and dependency folders
+./bin/macdisk projects --list-profiles
+./bin/macdisk projects ~/Projects --profiles node,rust,python
+./bin/macdisk projects clean ~/Projects --stale --dry-run
+
+# Find and clean leftover installer packages and disk images
+./bin/macdisk installers
+./bin/macdisk installers clean --older-than 30d --dry-run
+
+# Inspect and clean local AI and LLM model weights
+./bin/macdisk models
+./bin/macdisk models clean --provider huggingface --older-than 90d --dry-run
+
+# Inspect APFS purgeable space and thin local Time Machine snapshots
+./bin/macdisk snapshots
+./bin/macdisk snapshots thin --bytes 10GB --dry-run
+
 # Move paths to Trash safely
 ./bin/macdisk trash /path/to/old-file --dry-run
 ```
@@ -122,8 +143,10 @@ Run `./bin/macdisk --help` to inspect all options.
 
 1. **Move to Trash by Default**: Cleanup actions move files to the macOS Trash through `/usr/bin/trash` or Finder AppleScript.
 2. **Permanent Delete Confirmation**: Permanent deletion requires `--permanent` in the CLI or typing `DELETE` in the TUI dialog.
-3. **Protected Paths**: `SafeDeleter` rejects `/`, `/System`, `/Applications`, `/Library`, `/Users`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/dev`, `/Volumes`, and top-level user directories (`~`, `~/Library`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`, `~/.Trash`).
-4. **Full Disk Access**: macOS restricts access to protected user folders such as `~/Library/Mail` and `~/Library/Messages`. `macdisk` counts permission errors and continues scanning. Grant Full Disk Access to your terminal application in System Settings if you need complete coverage.
+3. **Protected Paths**: `SafeDeleter` rejects `/`, `/System`, `/Applications`, `/Library`, `/Users`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/dev`, `/Volumes`, top-level user directories (`~`, `~/Library`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`, `~/.Trash`), credential directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/Library/Keychains`), `.env*` secret files, package manager credentials (`.npmrc`, `.yarnrc`, `.pypirc`, `.netrc`), Finder favorites (`FavoriteItems.sfl*`), and `.git`, `.vscode`, `.idea`, or `.zed` paths outside Trash.
+4. **Offloaded iCloud Protection**: Scanners detect `SF_DATALESS` placeholders. Duplicate hashing, default large-file searches, installer ZIP checks, and local model sizing skip them so macOS does not download offloaded files.
+5. **Active-Process and Lock Guards**: Cache and dev-tool cleaners skip targets owned by running tools or Chromium browsers holding an active `SingletonLock`, unless you pass `--allow-active`.
+6. **Full Disk Access**: macOS restricts access to protected user folders such as `~/Library/Mail` and `~/Library/Messages`. `macdisk` counts permission errors and continues scanning. Grant Full Disk Access to your terminal application in System Settings if you need complete coverage.
 
 ## Dev Tool Command Kinds
 

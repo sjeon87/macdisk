@@ -22,8 +22,12 @@ import (
 	"github.com/jeon/macdisk/internal/devtools"
 	"github.com/jeon/macdisk/internal/dupes"
 	"github.com/jeon/macdisk/internal/fsutil"
+	"github.com/jeon/macdisk/internal/installers"
 	"github.com/jeon/macdisk/internal/large"
+	"github.com/jeon/macdisk/internal/models"
+	"github.com/jeon/macdisk/internal/projects"
 	"github.com/jeon/macdisk/internal/scanner"
+	"github.com/jeon/macdisk/internal/snapshots"
 	"github.com/jeon/macdisk/internal/support"
 )
 
@@ -40,6 +44,20 @@ func (m *testMockBackend) Trash(_ context.Context, path string) error {
 func (m *testMockBackend) PermanentDelete(_ context.Context, path string) error {
 	m.permanent = append(m.permanent, path)
 	return os.RemoveAll(path)
+}
+
+type tuiMockSnapshotRunner struct{}
+
+func (tuiMockSnapshotRunner) ListLocalSnapshots(context.Context, string) (string, error) {
+	return "Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-02-120000.local\n", nil
+}
+
+func (tuiMockSnapshotRunner) ThinLocalSnapshots(context.Context, string, uint64, int) (string, error) {
+	return "Thinned local snapshots:\ncom.apple.TimeMachine.2026-12-02-120000.local\n", nil
+}
+
+func (tuiMockSnapshotRunner) PurgeableSpace(context.Context, string) (uint64, error) {
+	return 128 << 20, nil
 }
 
 func buildTestModel(t *testing.T) (Model, *testMockBackend, string) {
@@ -67,6 +85,8 @@ func buildTestModel(t *testing.T) (Model, *testMockBackend, string) {
 		HomeDir:         home,
 		VolumePath:      root,
 		Deleter:         deleter,
+		ActiveCheck:     fsutil.NoopActiveChecker{},
+		SnapshotRunner:  tuiMockSnapshotRunner{},
 		DisableAutoScan: true,
 	})
 
@@ -105,7 +125,7 @@ func TestTUINavigationTabSwitchAndHelp(t *testing.T) {
 		t.Fatalf("narrow view missing file entry")
 	}
 
-	// Switch across all 7 tabs.
+	// Switch across all 9 tabs.
 	for _, tc := range []struct {
 		key  rune
 		want string
@@ -116,7 +136,9 @@ func TestTUINavigationTabSwitchAndHelp(t *testing.T) {
 		{'5', "Apps & Leftovers"},
 		{'6', "AI Agent Sessions & Caches"},
 		{'7', "Developer Tool Commands"},
-		{'1', "Explorer"},
+		{'8', "Project Build & Dependency Folders"},
+		{'9', "Forgotten Installers & Disk Images"},
+		{'1', "alpha.bin"},
 	} {
 		next, _ = m.Update(keyRune(tc.key))
 		m = next.(Model)
@@ -124,6 +146,35 @@ func TestTUINavigationTabSwitchAndHelp(t *testing.T) {
 			t.Fatalf("tab %c view missing %q", tc.key, tc.want)
 		}
 	}
+
+	// Verify v sub-views on Caches (Snapshots) and Agents (Models).
+	next, _ = m.Update(keyRune('2'))
+	m = next.(Model)
+	next, _ = m.Update(keyRune('v'))
+	m = next.(Model)
+	if !strings.Contains(m.View(), "APFS Snapshots & Purgeable Space") {
+		t.Fatalf("Caches v toggle did not open Snapshots view")
+	}
+	next, _ = m.Update(keyRune('v'))
+	m = next.(Model)
+	if !strings.Contains(m.View(), "Mac and Developer Caches") {
+		t.Fatalf("Caches v toggle did not return to Caches view")
+	}
+
+	next, _ = m.Update(keyRune('6'))
+	m = next.(Model)
+	next, _ = m.Update(keyRune('v'))
+	m = next.(Model)
+	if !strings.Contains(m.View(), "Local AI Models") {
+		t.Fatalf("Agents v toggle did not open Local AI Models view")
+	}
+	next, _ = m.Update(keyRune('v'))
+	m = next.(Model)
+	if !strings.Contains(m.View(), "AI Agent Sessions & Caches") {
+		t.Fatalf("Agents v toggle did not return to Agents view")
+	}
+	next, _ = m.Update(keyRune('1'))
+	m = next.(Model)
 
 	// Toggle help overlay on and off.
 	next, _ = m.Update(keyRune('?'))
@@ -351,6 +402,74 @@ func TestTUILayoutFitsTerminalBounds(t *testing.T) {
 	}, nil)
 
 	m.resolveDevtools()
+	m.caches.setSnapshotResult(&snapshots.ScanResult{
+		MountPoint:       "/",
+		Volume:           fsutil.VolumeStats{MountPath: "/", TotalBytes: 500 << 30, AvailBytes: 120 << 30, FreeBytes: 120 << 30, PurgeableBytes: 4 << 30},
+		TimeMachineCount: 1,
+		ThirdPartyCount:  1,
+		Snapshots: []snapshots.Snapshot{
+			{Name: "com.apple.TimeMachine.2026-12-02-120000.local", Kind: snapshots.KindTimeMachine, Owner: "Time Machine", CreatedAt: now},
+			{Name: "com.bombich.ccc.ABC123", Kind: snapshots.KindThirdParty, Owner: "com.bombich.ccc"},
+		},
+	}, nil)
+	m.agents.setModelResult(&models.ScanResult{
+		Providers: []models.ProviderSummary{{
+			ID:         "ollama",
+			Name:       "Ollama",
+			RootPaths:  []string{"/Users/test/.ollama/models"},
+			TotalBytes: 4 << 30,
+			ModelCount: 1,
+			Items: []models.ModelItem{{
+				ID:          "ollama:llama3:latest",
+				ProviderID:  "ollama",
+				Provider:    "Ollama",
+				Name:        norm.NFD.String("모델_llama3:latest"),
+				Safety:      "caution",
+				PrimaryPath: "/Users/test/.ollama/models/manifests/llama3/latest",
+				Paths:       []string{"/Users/test/.ollama/models/manifests/llama3/latest"},
+				SharedBlobs: true,
+				Hint:        "Shared blobs protected. Run: ollama rm llama3:latest",
+				SizeBytes:   4 << 30,
+				ModTime:     now.Add(-20 * 24 * time.Hour),
+				Age:         20 * 24 * time.Hour,
+			}},
+		}},
+		TotalBytes: 4 << 30,
+		TotalCount: 1,
+	}, nil)
+	m.projects.setResult(&projects.ScanResult{
+		Items: []projects.ArtifactItem{{
+			ID:             filepath.Join(work, "web", "node_modules"),
+			Name:           "node_modules",
+			Path:           filepath.Join(work, norm.NFD.String("웹프로젝트"), "node_modules"),
+			ProjectPath:    filepath.Join(work, norm.NFD.String("웹프로젝트")),
+			ProjectName:    norm.NFD.String("웹프로젝트"),
+			ProfileID:      "node",
+			Profiles:       []string{"node"},
+			Safety:         projects.SafetySafe,
+			SizeBytes:      256 << 20,
+			FileCount:      1200,
+			ModTime:        now.Add(-30 * 24 * time.Hour),
+			ProjectModTime: now.Add(-30 * 24 * time.Hour),
+			Age:            30 * 24 * time.Hour,
+		}},
+		TotalBytes:     256 << 20,
+		CleanableBytes: 256 << 20,
+		TotalCount:     1,
+	}, nil)
+	m.installers.setResult(&installers.ScanResult{
+		Items: []installers.InstallerItem{{
+			Name:      norm.NFD.String("설치프로그램_Installer_v2.dmg"),
+			Path:      filepath.Join(work, "Downloads", norm.NFD.String("설치프로그램_Installer_v2.dmg")),
+			Kind:      "dmg",
+			Source:    "Downloads",
+			SizeBytes: 512 << 20,
+			ModTime:   now.Add(-45 * 24 * time.Hour),
+			Age:       45 * 24 * time.Hour,
+		}},
+		TotalBytes: 512 << 20,
+		TotalCount: 1,
+	}, nil)
 
 	sizes := []struct{ w, h int }{
 		{80, 24},
@@ -360,10 +479,19 @@ func TestTUILayoutFitsTerminalBounds(t *testing.T) {
 	for _, sz := range sizes {
 		next, _ := m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
 		m = next.(Model)
-		for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents, TabDevTools} {
+		for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents, TabDevTools, TabProjects, TabInstallers} {
 			m.activeTab = tab
 			assertViewFitsBounds(t, fmt.Sprintf("%s_%dx%d", tab.String(), sz.w, sz.h), m.View(), sz.w, sz.h)
 		}
+		m.activeTab = TabCaches
+		m.caches.showSnapshots = true
+		assertViewFitsBounds(t, fmt.Sprintf("Snapshots_%dx%d", sz.w, sz.h), m.View(), sz.w, sz.h)
+		m.caches.showSnapshots = false
+
+		m.activeTab = TabAgents
+		m.agents.showModels = true
+		assertViewFitsBounds(t, fmt.Sprintf("Models_%dx%d", sz.w, sz.h), m.View(), sz.w, sz.h)
+		m.agents.showModels = false
 	}
 }
 
@@ -525,7 +653,7 @@ func TestTUIManualRescanUpdatesVolume(t *testing.T) {
 		Children:  []caches.CacheChild{{Name: "pkg.tgz", Path: filepath.Join(work, "hb", "pkg.tgz"), SizeBytes: 1024}},
 	}}, nil)
 
-	for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents, TabDevTools} {
+	for _, tab := range []Tab{TabExplorer, TabCaches, TabLarge, TabDupes, TabApps, TabAgents, TabDevTools, TabProjects, TabInstallers} {
 		m.activeTab = tab
 		m.hasVolume = false
 		m.volume = fsutil.VolumeStats{}

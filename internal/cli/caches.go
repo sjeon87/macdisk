@@ -25,7 +25,7 @@ func newCachesCmd(deps AppDeps) *cobra.Command {
 		Short: "Inspect and clean macOS and developer caches",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			targets, err := caches.Scan(cmd.Context(), deps.HomeDir)
+			targets, err := caches.ScanWithChecker(cmd.Context(), deps.HomeDir, deps.ActiveCheck)
 			if err != nil {
 				return err
 			}
@@ -76,6 +76,7 @@ func newCachesCleanCmd(deps AppDeps) *cobra.Command {
 	var dryRun bool
 	var permanent bool
 	var yes bool
+	var allowActive bool
 	var asJSON bool
 
 	cmd := &cobra.Command{
@@ -87,7 +88,7 @@ func newCachesCleanCmd(deps AppDeps) *cobra.Command {
 				return errors.New("select targets with --safe, --target <id>, or --all")
 			}
 
-			scanned, err := caches.Scan(cmd.Context(), deps.HomeDir)
+			scanned, err := caches.ScanWithChecker(cmd.Context(), deps.HomeDir, deps.ActiveCheck)
 			if err != nil {
 				return err
 			}
@@ -140,8 +141,11 @@ func newCachesCleanCmd(deps AppDeps) *cobra.Command {
 			}
 
 			report, err := caches.Clean(cmd.Context(), deps.Deleter, chosen, caches.CleanOptions{
-				Mode:   mode,
-				DryRun: dryRun,
+				Mode:        mode,
+				DryRun:      dryRun,
+				ActiveCheck: deps.ActiveCheck,
+				AllowActive: allowActive,
+				HomeDir:     deps.HomeDir,
 			})
 			if err != nil {
 				return err
@@ -158,12 +162,22 @@ func newCachesCleanCmd(deps AppDeps) *cobra.Command {
 			if dryRun {
 				verb = "Dry-run checked"
 			}
-			fmt.Fprintf(deps.Stdout, "%s: %s (%d entries, %d failed)\n",
-				verb,
-				format.FormatBytes(report.FreedBytes),
-				len(report.Results),
-				report.Failed,
-			)
+			if report.Skipped > 0 {
+				fmt.Fprintf(deps.Stdout, "%s: %s (%d entries, %d skipped, %d failed)\n",
+					verb,
+					format.FormatBytes(report.FreedBytes),
+					len(report.Results),
+					report.Skipped,
+					report.Failed,
+				)
+			} else {
+				fmt.Fprintf(deps.Stdout, "%s: %s (%d entries, %d failed)\n",
+					verb,
+					format.FormatBytes(report.FreedBytes),
+					len(report.Results),
+					report.Failed,
+				)
+			}
 			if report.Failed > 0 {
 				return fmt.Errorf("%d cache items failed to clean", report.Failed)
 			}
@@ -178,6 +192,7 @@ func newCachesCleanCmd(deps AppDeps) *cobra.Command {
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Show planned changes without removing files")
 	cmd.Flags().BoolVar(&permanent, "permanent", false, "Delete items permanently instead of moving to Trash")
 	cmd.Flags().BoolVar(&yes, "yes", false, "Skip interactive confirmation prompt")
+	cmd.Flags().BoolVar(&allowActive, "allow-active", false, "Clean caches even when owner processes are active")
 	cmd.Flags().BoolVar(&asJSON, "json", false, "Write output as JSON")
 
 	return cmd

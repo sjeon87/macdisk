@@ -8,7 +8,7 @@ import (
 	"github.com/jeon/macdisk/internal/support"
 )
 
-// Tab identifies one of the seven main views in the TUI.
+// Tab identifies one of the nine main views in the TUI.
 type Tab int
 
 const (
@@ -19,10 +19,12 @@ const (
 	TabApps
 	TabAgents
 	TabDevTools
+	TabProjects
+	TabInstallers
 )
 
 // tabCount is the number of main views.
-const tabCount = TabDevTools + 1
+const tabCount = TabInstallers + 1
 
 // ParseTab parses a tab name string into a Tab value.
 func ParseTab(name string) (Tab, bool) {
@@ -41,6 +43,10 @@ func ParseTab(name string) (Tab, bool) {
 		return TabAgents, true
 	case "devtools", "dev", "tools", "dev-tools":
 		return TabDevTools, true
+	case "projects", "project", "purge":
+		return TabProjects, true
+	case "installers", "installer", "dmg":
+		return TabInstallers, true
 	default:
 		return TabExplorer, false
 	}
@@ -63,6 +69,10 @@ func (t Tab) String() string {
 		return "Agents"
 	case TabDevTools:
 		return "Dev Tools"
+	case TabProjects:
+		return "Projects"
+	case TabInstallers:
+		return "Installers"
 	default:
 		return "Explorer"
 	}
@@ -71,12 +81,24 @@ func (t Tab) String() string {
 // ShortString returns the compact label for a Tab. The tab bar uses it in narrow terminals.
 func (t Tab) ShortString() string {
 	switch t {
+	case TabExplorer:
+		return "Exp"
+	case TabCaches:
+		return "Cache"
 	case TabLarge:
 		return "Large"
 	case TabDupes:
 		return "Dupes"
+	case TabApps:
+		return "Apps"
+	case TabAgents:
+		return "AI"
 	case TabDevTools:
 		return "Dev"
+	case TabProjects:
+		return "Proj"
+	case TabInstallers:
+		return "Inst"
 	default:
 		return t.String()
 	}
@@ -88,7 +110,7 @@ func RenderHelpOverlay(width, height int) string {
 		titleStyle.Render("macdisk Keyboard Shortcuts"),
 		"",
 		normalTextStyle.Render("Global"),
-		"  1..7        Switch tab",
+		"  1..9        Switch tab",
 		"  Tab/S-Tab   Cycle tabs",
 		"  ?           Toggle help",
 		"  q / Ctrl+C  Quit",
@@ -103,9 +125,11 @@ func RenderHelpOverlay(width, height int) string {
 		"  o / d / D   Reveal in Finder / Move to Trash / Permanent delete",
 		"  r           Rescan directory",
 		"",
-		normalTextStyle.Render("Caches"),
+		normalTextStyle.Render("Caches & Snapshots"),
+		"  v           Switch Caches / APFS Snapshots",
 		"  Space / S   Toggle item / select SAFE targets",
 		"  Enter / Esc Inspect target children / return",
+		"  T           Thin local Time Machine snapshots (Snapshots view)",
 		"  d / D / r   Move to Trash / Permanent delete / rescan",
 		"  x           Open the tool command for this target in Dev Tools",
 		"",
@@ -129,12 +153,13 @@ func RenderHelpOverlay(width, height int) string {
 		"  Space / c   Toggle items / select Library data only",
 		"  d / D / r   Move to Trash / Permanent delete / rescan",
 		"",
-		normalTextStyle.Render("Agents"),
-		"  Enter / Esc Focus items / return to agent list",
+		normalTextStyle.Render("Agents & Local Models"),
+		"  v           Switch AI Agent Sessions / Local AI Models",
+		"  Enter / Esc Focus items / return to list",
 		"  Space / S   Toggle items / select SAFE items",
 		"  t / f / s   Cycle min age / kind filter / sort",
 		"  o / d / D   Reveal in Finder / Move to Trash / Permanent delete",
-		"  r           Rescan AI agent directories",
+		"  r           Rescan active view",
 		"",
 		normalTextStyle.Render("Dev Tools"),
 		"  Space / u   Toggle command / clear selection",
@@ -142,6 +167,18 @@ func RenderHelpOverlay(width, height int) string {
 		"  f / r       Cycle filter (All, Ready, Optimize, Purge) / refresh",
 		"  Enter       Confirm and run selected commands",
 		"  Esc         Cancel a running command",
+		"",
+		normalTextStyle.Render("Projects"),
+		"  Space / S   Toggle folder / select SAFE stale folders",
+		"  f / t / s   Cycle profile filter / min age / sort",
+		"  o / d / D   Reveal in Finder / Move to Trash / Permanent delete",
+		"  r           Rescan project directories",
+		"",
+		normalTextStyle.Render("Installers"),
+		"  Space / S   Toggle item / select visible stale installers",
+		"  f / t / s   Cycle kind filter / min age / sort",
+		"  o / d / D   Reveal in Finder / Move to Trash / Permanent delete",
+		"  r           Rescan installer directories",
 		"",
 		mutedStyle.Render("Support: " + support.URL + " (press b to open)"),
 		mutedStyle.Render("Press ? or Esc to close help."),

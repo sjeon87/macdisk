@@ -8,11 +8,12 @@ import (
 
 // VolumeStats stores disk space values for a mounted volume.
 type VolumeStats struct {
-	MountPath  string
-	TotalBytes uint64
-	AvailBytes uint64
-	FreeBytes  uint64
-	UsedBytes  uint64
+	MountPath      string `json:"mount_path"`
+	TotalBytes     uint64 `json:"total_bytes"`
+	AvailBytes     uint64 `json:"avail_bytes"`
+	FreeBytes      uint64 `json:"free_bytes"`
+	UsedBytes      uint64 `json:"used_bytes"`
+	PurgeableBytes uint64 `json:"purgeable_bytes"`
 }
 
 // VolumeInfo reads volume space statistics for the filesystem that contains path.

@@ -14,23 +14,29 @@ import (
 
 // CleanOptions configures cache removal behavior.
 type CleanOptions struct {
-	Mode   fsutil.DeleteMode
-	DryRun bool
+	Mode        fsutil.DeleteMode
+	DryRun      bool
+	ActiveCheck fsutil.ActiveChecker
+	AllowActive bool
+	HomeDir     string
 }
 
 // CleanResult stores the outcome for one removed cache target or child path.
 type CleanResult struct {
-	TargetID string `json:"target_id"`
-	Path     string `json:"path"`
-	Bytes    int64  `json:"bytes"`
-	DryRun   bool   `json:"dry_run"`
-	Error    string `json:"error,omitempty"`
+	TargetID   string `json:"target_id"`
+	Path       string `json:"path"`
+	Bytes      int64  `json:"bytes"`
+	DryRun     bool   `json:"dry_run"`
+	Skipped    bool   `json:"skipped,omitempty"`
+	SkipReason string `json:"skip_reason,omitempty"`
+	Error      string `json:"error,omitempty"`
 }
 
 // CleanReport summarizes a cache cleanup run.
 type CleanReport struct {
 	Results    []CleanResult `json:"results"`
 	FreedBytes int64         `json:"freed_bytes"`
+	Skipped    int           `json:"skipped,omitempty"`
 	Failed     int           `json:"failed"`
 }
 
@@ -41,6 +47,11 @@ func infoExists(path string) bool {
 
 // Scan inspects all default cache targets under homeDir in parallel.
 func Scan(ctx context.Context, homeDir string) ([]CacheTarget, error) {
+	return ScanWithChecker(ctx, homeDir, nil)
+}
+
+// ScanWithChecker inspects all default cache targets and annotates targets with active owner processes.
+func ScanWithChecker(ctx context.Context, homeDir string, checker fsutil.ActiveChecker) ([]CacheTarget, error) {
 	catalog := DefaultCatalog(homeDir)
 	results := make([]CacheTarget, len(catalog))
 
@@ -58,7 +69,20 @@ func Scan(ctx context.Context, homeDir string) ([]CacheTarget, error) {
 				results[idx] = t
 				return
 			}
-			results[idx] = scanTarget(ctx, t)
+			scanned := scanTarget(ctx, t)
+			if checker != nil && scanned.Exists {
+				if reason, active := ActiveTargetReason(homeDir, scanned, checker); active {
+					scanned.ActiveWarning = reason
+				} else if scanned.ID == "user-caches" {
+					for _, ch := range scanned.Children {
+						if creason, cactive := ActiveChildReason(homeDir, scanned.ID, ch.Name, checker); cactive {
+							scanned.ActiveWarning = "Active browser caches will be skipped: " + creason
+							break
+						}
+					}
+				}
+			}
+			results[idx] = scanned
 		}(i, target)
 	}
 
@@ -173,6 +197,38 @@ func scanTarget(ctx context.Context, target CacheTarget) CacheTarget {
 	return target
 }
 
+// ActiveTargetReason reports whether a cache target has an active owner process.
+func ActiveTargetReason(_ string, target CacheTarget, checker fsutil.ActiveChecker) (string, bool) {
+	if checker == nil || len(target.ProcessNames) == 0 {
+		return "", false
+	}
+	if proc, active := checker.ActiveProcess(target.ProcessNames); active {
+		return fmt.Sprintf("owner process %s is active", proc), true
+	}
+	return "", false
+}
+
+// ActiveChildReason reports whether a child entry under user-caches has an active browser lock or process.
+func ActiveChildReason(homeDir, targetID, childName string, checker fsutil.ActiveChecker) (string, bool) {
+	if checker == nil || targetID != "user-caches" {
+		return "", false
+	}
+	if appSupport := fsutil.BrowserAppSupportForCache(homeDir, childName); appSupport != "" {
+		if active, reason := checker.ActiveBrowserLock(appSupport); active {
+			if reason == "" {
+				reason = "browser lock active"
+			}
+			return fmt.Sprintf("%s (%s)", childName, reason), true
+		}
+	}
+	if procNames := fsutil.BrowserProcessNamesForCache(childName); len(procNames) > 0 {
+		if proc, active := checker.ActiveProcess(procNames); active {
+			return fmt.Sprintf("browser process %s is active", proc), true
+		}
+	}
+	return "", false
+}
+
 // Clean removes the selected cache targets with SafeDeleter.
 func Clean(ctx context.Context, deleter *fsutil.SafeDeleter, targets []CacheTarget, opts CleanOptions) (CleanReport, error) {
 	var report CleanReport
@@ -183,6 +239,10 @@ func Clean(ctx context.Context, deleter *fsutil.SafeDeleter, targets []CacheTarg
 	mode := opts.Mode
 	if mode == "" {
 		mode = fsutil.ModeTrash
+	}
+	homeDir := opts.HomeDir
+	if homeDir == "" {
+		homeDir = deleter.HomeDir
 	}
 
 	for _, target := range targets {
@@ -203,6 +263,19 @@ func Clean(ctx context.Context, deleter *fsutil.SafeDeleter, targets []CacheTarg
 			report.Failed++
 			continue
 		}
+		if !opts.AllowActive && opts.ActiveCheck != nil {
+			if reason, active := ActiveTargetReason(homeDir, target, opts.ActiveCheck); active {
+				report.Results = append(report.Results, CleanResult{
+					TargetID:   target.ID,
+					Path:       target.Path,
+					DryRun:     opts.DryRun,
+					Skipped:    true,
+					SkipReason: reason,
+				})
+				report.Skipped++
+				continue
+			}
+		}
 
 		switch target.Strategy {
 		case StrategyDeletePath:
@@ -213,6 +286,19 @@ func Clean(ctx context.Context, deleter *fsutil.SafeDeleter, targets []CacheTarg
 			for _, p := range paths {
 				if err := ctx.Err(); err != nil {
 					return report, err
+				}
+				if !opts.AllowActive && opts.ActiveCheck != nil {
+					if reason, active := ActiveChildReason(homeDir, target.ID, filepath.Base(p), opts.ActiveCheck); active {
+						report.Results = append(report.Results, CleanResult{
+							TargetID:   target.ID,
+							Path:       p,
+							DryRun:     opts.DryRun,
+							Skipped:    true,
+							SkipReason: reason,
+						})
+						report.Skipped++
+						continue
+					}
 				}
 				rec, err := deleter.Delete(ctx, p, mode, opts.DryRun)
 				appendCleanRecord(&report, target.ID, p, rec.Bytes, opts.DryRun, err)
