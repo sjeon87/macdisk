@@ -3,6 +3,7 @@ package fsutil
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -246,4 +247,143 @@ func TestVolumeInfoAndLstat(t *testing.T) {
 	if vol.TotalBytes == 0 {
 		t.Fatalf("VolumeInfo TotalBytes = 0")
 	}
+}
+
+func TestMacBackendTrashFinderFallback(t *testing.T) {
+	realMacErr := `2026-12-07 12:12:32.345 trash[87140:58599444] # Error attempting to move /Applications/Admin.app to the trash folder, Error Domain=NSCocoaErrorDomain Code=513 "“Admin.app” couldn` + "\u2019" + `t be moved to the trash because you don` + "\u2019" + `t have permission to access it." UserInfo={NSUnderlyingError=0x778cc68930 {Error Domain=NSOSStatusErrorDomain Code=-5000 "afpAccessDenied: Insufficient access privileges for operation"}}`
+
+	t.Run("trash succeeds without Finder", func(t *testing.T) {
+		var trashCalls, finderCalls int
+		b := MacBackend{
+			hasTrash:      func() bool { return true },
+			isInteractive: func() bool { return true },
+			runTrash: func(_ context.Context, _ string) (string, error) {
+				trashCalls++
+				return "", nil
+			},
+			runFinder: func(_ context.Context, _ string) (string, error) {
+				finderCalls++
+				return "", nil
+			},
+		}
+		if err := b.Trash(context.Background(), "/Applications/Demo.app"); err != nil {
+			t.Fatalf("Trash failed: %v", err)
+		}
+		if trashCalls != 1 || finderCalls != 0 {
+			t.Fatalf("calls trash=%d finder=%d, want 1 and 0", trashCalls, finderCalls)
+		}
+	})
+
+	t.Run("permission error triggers Finder fallback when interactive", func(t *testing.T) {
+		var finderCalls int
+		var hadDeadline bool
+		b := MacBackend{
+			hasTrash:      func() bool { return true },
+			isInteractive: func() bool { return true },
+			runTrash: func(_ context.Context, _ string) (string, error) {
+				return realMacErr, errors.New("exit status 5")
+			},
+			runFinder: func(ctx context.Context, _ string) (string, error) {
+				finderCalls++
+				_, hadDeadline = ctx.Deadline()
+				return "", nil
+			},
+		}
+		if err := b.Trash(context.Background(), "/Applications/Admin.app"); err != nil {
+			t.Fatalf("Trash failed: %v", err)
+		}
+		if finderCalls != 1 || !hadDeadline {
+			t.Fatalf("finderCalls=%d hadDeadline=%t, want 1 and true", finderCalls, hadDeadline)
+		}
+	})
+
+	t.Run("permission error in non-interactive mode skips Finder", func(t *testing.T) {
+		var finderCalls int
+		b := MacBackend{
+			hasTrash:      func() bool { return true },
+			isInteractive: func() bool { return false },
+			runTrash: func(_ context.Context, _ string) (string, error) {
+				return realMacErr, errors.New("exit status 5")
+			},
+			runFinder: func(_ context.Context, _ string) (string, error) {
+				finderCalls++
+				return "", nil
+			},
+		}
+		err := b.Trash(context.Background(), "/Applications/Admin.app")
+		if err == nil {
+			t.Fatal("expected error in non-interactive mode")
+		}
+		if finderCalls != 0 {
+			t.Fatalf("finderCalls = %d, want 0", finderCalls)
+		}
+		if !strings.Contains(err.Error(), "interactive terminal") {
+			t.Fatalf("error = %q, want mention of interactive terminal", err.Error())
+		}
+	})
+
+	t.Run("DisableFinderFallback skips Finder", func(t *testing.T) {
+		var finderCalls int
+		b := MacBackend{
+			DisableFinderFallback: true,
+			hasTrash:              func() bool { return true },
+			isInteractive:         func() bool { return true },
+			runTrash: func(_ context.Context, _ string) (string, error) {
+				return realMacErr, errors.New("exit status 5")
+			},
+			runFinder: func(_ context.Context, _ string) (string, error) {
+				finderCalls++
+				return "", nil
+			},
+		}
+		if err := b.Trash(context.Background(), "/Applications/Admin.app"); err == nil {
+			t.Fatal("expected error when fallback disabled")
+		}
+		if finderCalls != 0 {
+			t.Fatalf("finderCalls = %d, want 0", finderCalls)
+		}
+	})
+
+	t.Run("non-permission error skips Finder", func(t *testing.T) {
+		var finderCalls int
+		b := MacBackend{
+			hasTrash:      func() bool { return true },
+			isInteractive: func() bool { return true },
+			runTrash: func(_ context.Context, _ string) (string, error) {
+				return "No such file or directory", errors.New("exit status 1")
+			},
+			runFinder: func(_ context.Context, _ string) (string, error) {
+				finderCalls++
+				return "", nil
+			},
+		}
+		if err := b.Trash(context.Background(), "/Applications/Missing.app"); err == nil {
+			t.Fatal("expected error for non-permission failure")
+		}
+		if finderCalls != 0 {
+			t.Fatalf("finderCalls = %d, want 0", finderCalls)
+		}
+	})
+
+	t.Run("missing trash binary calls Finder directly", func(t *testing.T) {
+		var trashCalls, finderCalls int
+		b := MacBackend{
+			hasTrash:      func() bool { return false },
+			isInteractive: func() bool { return false },
+			runTrash: func(_ context.Context, _ string) (string, error) {
+				trashCalls++
+				return "", nil
+			},
+			runFinder: func(_ context.Context, _ string) (string, error) {
+				finderCalls++
+				return "", nil
+			},
+		}
+		if err := b.Trash(context.Background(), "/Applications/Demo.app"); err != nil {
+			t.Fatalf("Trash failed: %v", err)
+		}
+		if trashCalls != 0 || finderCalls != 1 {
+			t.Fatalf("calls trash=%d finder=%d, want 0 and 1", trashCalls, finderCalls)
+		}
+	})
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -109,4 +110,32 @@ func TestActiveBrowserLockStates(t *testing.T) {
 		t.Fatalf("expected firefox process names")
 	}
 	_ = strconv.Itoa(0)
+}
+
+func TestProcessActiveCheckerActiveBundle(t *testing.T) {
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	checker := &ProcessActiveChecker{
+		nowFn: func() time.Time { return now },
+		runPS: func() ([]byte, error) {
+			return []byte(strings.Join([]string{
+				"/Applications/Demo.app/Contents/MacOS/Demo",
+				"/Applications/HelperHost.app/Contents/Frameworks/Nested Helper.app/Contents/MacOS/Nested Helper",
+				"/Applications/My App.app/Contents/MacOS/My App",
+				"/Applications/FooBar.app/Contents/MacOS/FooBar",
+			}, "\n")), nil
+		},
+	}
+
+	if proc, ok := checker.ActiveBundle("/Applications/Demo.app"); !ok || proc != "Demo" {
+		t.Fatalf("ActiveBundle(Demo.app) = (%q, %t), want (\"Demo\", true)", proc, ok)
+	}
+	if proc, ok := checker.ActiveBundle("/Applications/HelperHost.app"); !ok || proc != "Nested Helper" {
+		t.Fatalf("ActiveBundle(HelperHost.app) = (%q, %t), want (\"Nested Helper\", true)", proc, ok)
+	}
+	if proc, ok := checker.ActiveBundle("/Applications/My App.app"); !ok || proc != "My App" {
+		t.Fatalf("ActiveBundle(My App.app) = (%q, %t), want (\"My App\", true)", proc, ok)
+	}
+	if proc, ok := checker.ActiveBundle("/Applications/Foo.app"); ok {
+		t.Fatalf("ActiveBundle(Foo.app) matched %q, want false", proc)
+	}
 }

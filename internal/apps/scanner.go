@@ -2,25 +2,33 @@ package apps
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/jeon/macdisk/internal/fsutil"
 	"github.com/jeon/macdisk/internal/scanner"
 )
 
-// Config configures installed app and ~/Library scanning paths.
+// Config configures installed app, ~/Library, and /Library scan paths.
 type Config struct {
-	HomeDir       string
-	AppDirs       []string
-	SystemAppDirs []string
+	HomeDir          string
+	AppDirs          []string
+	SystemAppDirs    []string
+	SystemLibraryDir string
+	ActiveCheck      fsutil.ActiveChecker
+	AppGroupsReader  func(ctx context.Context, bundlePath string) ([]string, error)
 }
 
-// DefaultConfig returns standard macOS app and user Library directories.
+// DefaultConfig returns standard macOS app, user Library, and system Library directories.
 func DefaultConfig(homeDir string) Config {
 	return Config{
 		HomeDir: homeDir,
@@ -32,25 +40,32 @@ func DefaultConfig(homeDir string) Config {
 			"/System/Applications",
 			"/System/Applications/Utilities",
 		},
+		SystemLibraryDir: "/Library",
 	}
 }
 
-// Artifact describes one ~/Library item linked to an app or orphan identifier.
+// Artifact describes one Library item linked to an app or orphan identifier.
 type Artifact struct {
-	Path      string `json:"path"`
-	Kind      string `json:"kind"`
-	SizeBytes int64  `json:"size_bytes"`
+	Path       string   `json:"path"`
+	Kind       string   `json:"kind"`
+	SizeBytes  int64    `json:"size_bytes"`
+	SharedWith []string `json:"shared_with,omitempty"`
 }
 
-// AppInfo describes an installed macOS application and its ~/Library artifacts.
+// AppInfo describes an installed macOS application and its Library artifacts.
 type AppInfo struct {
-	Name       string     `json:"name"`
-	BundleID   string     `json:"bundle_id"`
-	Version    string     `json:"version"`
-	BundlePath string     `json:"bundle_path"`
-	BundleSize int64      `json:"bundle_size"`
-	Artifacts  []Artifact `json:"artifacts"`
-	TotalSize  int64      `json:"total_size"`
+	Name            string     `json:"name"`
+	BundleID        string     `json:"bundle_id"`
+	Version         string     `json:"version"`
+	Executable      string     `json:"executable,omitempty"`
+	BundlePath      string     `json:"bundle_path"`
+	BundleSize      int64      `json:"bundle_size"`
+	Artifacts       []Artifact `json:"artifacts"`
+	SharedArtifacts []Artifact `json:"shared_artifacts,omitempty"`
+	SystemArtifacts []Artifact `json:"system_artifacts,omitempty"`
+	TotalSize       int64      `json:"total_size"`
+	Active          bool       `json:"active,omitempty"`
+	ActiveReason    string     `json:"active_reason,omitempty"`
 }
 
 // OrphanGroup describes ~/Library artifacts with no matching installed app.
@@ -62,8 +77,9 @@ type OrphanGroup struct {
 
 // ScanResult holds installed apps and orphaned ~/Library leftovers.
 type ScanResult struct {
-	Apps    []AppInfo     `json:"apps"`
-	Orphans []OrphanGroup `json:"orphans"`
+	Apps             []AppInfo     `json:"apps"`
+	Orphans          []OrphanGroup `json:"orphans"`
+	PermissionErrors int64         `json:"permission_errors,omitempty"`
 }
 
 type libraryLocation struct {
@@ -86,10 +102,23 @@ var libraryLocations = []libraryLocation{
 	{Kind: "LaunchAgents", RelPath: "LaunchAgents"},
 }
 
+var systemLibraryLocations = []libraryLocation{
+	{Kind: "System Application Support", RelPath: "Application Support"},
+	{Kind: "System Caches", RelPath: "Caches"},
+	{Kind: "System Preferences", RelPath: "Preferences"},
+	{Kind: "System Logs", RelPath: "Logs"},
+	{Kind: "System LaunchAgents", RelPath: "LaunchAgents"},
+	{Kind: "System LaunchDaemons", RelPath: "LaunchDaemons"},
+	{Kind: "PrivilegedHelperTools", RelPath: "PrivilegedHelperTools"},
+}
+
 var nameMatchKinds = map[string]bool{
-	"Application Support": true,
-	"Caches":              true,
-	"Logs":                true,
+	"Application Support":        true,
+	"Caches":                     true,
+	"Logs":                       true,
+	"System Application Support": true,
+	"System Caches":              true,
+	"System Logs":                true,
 }
 
 var (
@@ -116,19 +145,35 @@ type discoveredBundle struct {
 	Display    string
 	BundleName string
 	BundleID   string
+	Executable string
 	HelperIDs  []string
+	AppGroups  []string
 	Version    string
 	Path       string
 	IsSystem   bool
 }
 
-// Scan discovers installed apps, matches ~/Library artifacts, and groups orphaned leftovers.
+type sharedMatch struct {
+	entryIdx   int
+	sharedWith []string
+}
+
+// Scan discovers installed apps, matches Library artifacts, protects shared data, and groups orphans.
 func Scan(ctx context.Context, cfg Config) (*ScanResult, error) {
-	userBundles, extraSystem := discoverBundles(cfg.AppDirs, false)
-	systemBundles, _ := discoverBundles(cfg.SystemAppDirs, true)
+	var permErrors atomic.Int64
+
+	userBundles, extraSystem := discoverBundles(cfg.AppDirs, false, &permErrors)
+	systemBundles, _ := discoverBundles(cfg.SystemAppDirs, true, &permErrors)
 	systemBundles = append(systemBundles, extraSystem...)
 
-	entries := indexLibraryEntries(cfg.HomeDir)
+	if err := populateAppGroups(ctx, userBundles, cfg.AppGroupsReader); err != nil {
+		return nil, err
+	}
+
+	var entries []libraryEntry
+	if strings.TrimSpace(cfg.HomeDir) != "" {
+		entries = indexLibraryDir(filepath.Join(cfg.HomeDir, "Library"), libraryLocations, &permErrors)
+	}
 
 	installedIDs := make(map[string]struct{})
 	addBundleIDs := func(b discoveredBundle) {
@@ -140,6 +185,16 @@ func Scan(ctx context.Context, cfg Config) (*ScanResult, error) {
 				installedIDs[strings.ToLower(hid)] = struct{}{}
 			}
 		}
+		for _, g := range b.AppGroups {
+			lg := strings.ToLower(strings.TrimSpace(g))
+			if lg == "" {
+				continue
+			}
+			installedIDs[lg] = struct{}{}
+			if normID, ok := normalizeLibraryIdentifier("Group Containers", g); ok {
+				installedIDs[strings.ToLower(normID)] = struct{}{}
+			}
+		}
 	}
 	for _, b := range userBundles {
 		addBundleIDs(b)
@@ -148,34 +203,75 @@ func Scan(ctx context.Context, cfg Config) (*ScanResult, error) {
 		addBundleIDs(b)
 	}
 
+	vendorApps := buildVendorApps(userBundles, systemBundles)
+
 	// Claim system app entries first so system leftovers do not appear as orphans.
+	claimedBySystem := make([]bool, len(entries))
 	for _, b := range systemBundles {
-		for i := range entries {
-			if matchesBundle(entries[i], b) {
-				entries[i].Claimed = true
+		for j := range entries {
+			if matchesBundle(entries[j], b) {
+				claimedBySystem[j] = true
+				entries[j].Claimed = true
 			}
 		}
 	}
+
+	matchedUserApps := make([][]int, len(entries))
+	for i, b := range userBundles {
+		for j := range entries {
+			if matchesBundle(entries[j], b) {
+				matchedUserApps[j] = append(matchedUserApps[j], i)
+			}
+		}
+	}
+
+	removableIndices := make([][]int, len(userBundles))
+	sharedEntries := make([][]sharedMatch, len(userBundles))
+	for j := range entries {
+		owners := matchedUserApps[j]
+		if claimedBySystem[j] {
+			entries[j].Claimed = true
+			for _, u := range owners {
+				sharedWith := []string{"macOS System"}
+				for _, other := range owners {
+					if other != u && !containsFold(sharedWith, userBundles[other].Name) {
+						sharedWith = append(sharedWith, userBundles[other].Name)
+					}
+				}
+				sort.Strings(sharedWith)
+				sharedEntries[u] = append(sharedEntries[u], sharedMatch{entryIdx: j, sharedWith: sharedWith})
+			}
+			continue
+		}
+		if len(owners) >= 2 {
+			entries[j].Claimed = true
+			for _, u := range owners {
+				sharedWith := collectOtherOwnerNames(userBundles, owners, u)
+				sharedEntries[u] = append(sharedEntries[u], sharedMatch{entryIdx: j, sharedWith: sharedWith})
+			}
+			continue
+		}
+		if len(owners) == 1 {
+			entries[j].Claimed = true
+			u := owners[0]
+			if vOwners, shared := sharedVendorOwners(entries[j], userBundles[u], vendorApps); shared {
+				sharedEntries[u] = append(sharedEntries[u], sharedMatch{entryIdx: j, sharedWith: vOwners})
+			} else {
+				removableIndices[u] = append(removableIndices[u], j)
+			}
+		}
+	}
+
+	// Measure sizes of all matched user entries (removable and shared) in parallel.
+	measureEntrySizes(ctx, entries, func(e *libraryEntry) bool {
+		return e.Claimed
+	}, &permErrors)
+
+	systemArtsByApp := scanSystemLibrary(ctx, cfg.SystemLibraryDir, systemBundles, userBundles, vendorApps, &permErrors)
 
 	apps := make([]AppInfo, len(userBundles))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 6)
-
-	// Measure bundle sizes and match artifacts for user apps.
-	matchedIndices := make([][]int, len(userBundles))
-	for i, b := range userBundles {
-		for j := range entries {
-			if matchesBundle(entries[j], b) {
-				entries[j].Claimed = true
-				matchedIndices[i] = append(matchedIndices[i], j)
-			}
-		}
-	}
-
-	// Measure sizes of all matched entries and app bundles in parallel.
-	measureEntrySizes(ctx, entries, func(e *libraryEntry) bool {
-		return e.Claimed
-	})
 
 	for i, b := range userBundles {
 		wg.Add(1)
@@ -187,16 +283,18 @@ func Scan(ctx context.Context, cfg Config) (*ScanResult, error) {
 			case <-ctx.Done():
 				return
 			}
-			bundleSize := measureDirOrFile(ctx, bundle.Path)
+			bundleSize := measureDirOrFile(ctx, bundle.Path, &permErrors)
 			info := AppInfo{
-				Name:       bundle.Name,
-				BundleID:   bundle.BundleID,
-				Version:    bundle.Version,
-				BundlePath: bundle.Path,
-				BundleSize: bundleSize,
-				TotalSize:  bundleSize,
+				Name:            bundle.Name,
+				BundleID:        bundle.BundleID,
+				Version:         bundle.Version,
+				Executable:      bundle.Executable,
+				BundlePath:      bundle.Path,
+				BundleSize:      bundleSize,
+				TotalSize:       bundleSize,
+				SystemArtifacts: systemArtsByApp[idx],
 			}
-			for _, ei := range matchedIndices[idx] {
+			for _, ei := range removableIndices[idx] {
 				ent := entries[ei]
 				art := Artifact{
 					Path:      ent.Path,
@@ -206,7 +304,22 @@ func Scan(ctx context.Context, cfg Config) (*ScanResult, error) {
 				info.Artifacts = append(info.Artifacts, art)
 				info.TotalSize += ent.SizeBytes
 			}
+			for _, sm := range sharedEntries[idx] {
+				ent := entries[sm.entryIdx]
+				info.SharedArtifacts = append(info.SharedArtifacts, Artifact{
+					Path:       ent.Path,
+					Kind:       ent.Kind,
+					SizeBytes:  ent.SizeBytes,
+					SharedWith: sm.sharedWith,
+				})
+			}
 			sortArtifacts(info.Artifacts)
+			sortArtifacts(info.SharedArtifacts)
+			sortArtifacts(info.SystemArtifacts)
+			if reason, active := ActiveAppReason(info, cfg.ActiveCheck); active {
+				info.Active = true
+				info.ActiveReason = reason
+			}
 			apps[idx] = info
 		}(i, b)
 	}
@@ -235,7 +348,7 @@ func Scan(ctx context.Context, cfg Config) (*ScanResult, error) {
 		orphanByIdx[i] = id
 	}
 
-	measureIndices(ctx, entries, orphanByIdx)
+	measureIndices(ctx, entries, orphanByIdx, &permErrors)
 
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -282,12 +395,235 @@ func Scan(ctx context.Context, cfg Config) (*ScanResult, error) {
 	})
 
 	return &ScanResult{
-		Apps:    apps,
-		Orphans: orphans,
+		Apps:             apps,
+		Orphans:          orphans,
+		PermissionErrors: permErrors.Load(),
 	}, nil
 }
 
-func discoverBundles(dirs []string, isSystem bool) ([]discoveredBundle, []discoveredBundle) {
+// ActiveAppReason returns a running-process reason when app has an active process.
+func ActiveAppReason(app AppInfo, checker fsutil.ActiveChecker) (string, bool) {
+	if checker == nil {
+		return "", false
+	}
+	if bc, ok := checker.(fsutil.BundleActiveChecker); ok {
+		if proc, active := bc.ActiveBundle(app.BundlePath); active {
+			return fmt.Sprintf("process %s is running", proc), true
+		}
+		return "", false
+	}
+	var names []string
+	if exe := strings.TrimSpace(app.Executable); exe != "" {
+		names = append(names, exe)
+	}
+	if name := strings.TrimSpace(app.Name); name != "" && !strings.EqualFold(name, app.Executable) {
+		names = append(names, name)
+	}
+	if proc, active := checker.ActiveProcess(names); active {
+		return fmt.Sprintf("process %s is running", proc), true
+	}
+	return "", false
+}
+
+func populateAppGroups(ctx context.Context, bundles []discoveredBundle, reader func(context.Context, string) ([]string, error)) error {
+	if len(bundles) == 0 {
+		return nil
+	}
+	if reader == nil {
+		reader = defaultReadAppGroups
+	}
+
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for i := range bundles {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			groups, err := reader(ctx, bundles[idx].Path)
+			if err == nil && len(groups) > 0 {
+				bundles[idx].AppGroups = groups
+			}
+		}(i)
+	}
+	wg.Wait()
+	return ctx.Err()
+}
+
+func buildVendorApps(userBundles, systemBundles []discoveredBundle) map[string][]string {
+	sets := make(map[string]map[string]struct{})
+	add := func(b discoveredBundle) {
+		parts := strings.Split(strings.ToLower(strings.TrimSpace(b.BundleID)), ".")
+		if len(parts) < 3 || parts[0] == "" || parts[1] == "" {
+			return
+		}
+		name := strings.TrimSpace(b.Name)
+		if name == "" {
+			return
+		}
+		prefix := parts[0] + "." + parts[1]
+		if sets[prefix] == nil {
+			sets[prefix] = make(map[string]struct{})
+		}
+		sets[prefix][name] = struct{}{}
+	}
+	for _, b := range userBundles {
+		add(b)
+	}
+	for _, b := range systemBundles {
+		add(b)
+	}
+
+	out := make(map[string][]string, len(sets))
+	for prefix, names := range sets {
+		list := make([]string, 0, len(names))
+		for n := range names {
+			list = append(list, n)
+		}
+		sort.Strings(list)
+		out[prefix] = list
+	}
+	return out
+}
+
+func sharedVendorOwners(ent libraryEntry, b discoveredBundle, vendorApps map[string][]string) ([]string, bool) {
+	if !nameMatchKinds[ent.Kind] {
+		return nil, false
+	}
+	parts := strings.Split(strings.ToLower(strings.TrimSpace(b.BundleID)), ".")
+	if len(parts) < 3 || parts[0] == "" || parts[1] == "" {
+		return nil, false
+	}
+	if ent.LowerName != parts[1] {
+		return nil, false
+	}
+	owners := vendorApps[parts[0]+"."+parts[1]]
+	if len(owners) < 2 {
+		return nil, false
+	}
+	var others []string
+	for _, owner := range owners {
+		if !strings.EqualFold(owner, b.Name) {
+			others = append(others, owner)
+		}
+	}
+	if len(others) == 0 {
+		return nil, false
+	}
+	sort.Strings(others)
+	return others, true
+}
+
+func collectOtherOwnerNames(bundles []discoveredBundle, owners []int, selfIdx int) []string {
+	var out []string
+	for _, other := range owners {
+		if other == selfIdx {
+			continue
+		}
+		name := strings.TrimSpace(bundles[other].Name)
+		if name != "" && !containsFold(out, name) {
+			out = append(out, name)
+		}
+	}
+	if len(out) == 0 {
+		for _, other := range owners {
+			if other != selfIdx && bundles[other].BundleID != "" {
+				out = append(out, bundles[other].BundleID)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func containsFold(items []string, target string) bool {
+	for _, it := range items {
+		if strings.EqualFold(it, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func scanSystemLibrary(
+	ctx context.Context,
+	sysLibDir string,
+	systemBundles []discoveredBundle,
+	userBundles []discoveredBundle,
+	vendorApps map[string][]string,
+	permErrors *atomic.Int64,
+) [][]Artifact {
+	out := make([][]Artifact, len(userBundles))
+	if strings.TrimSpace(sysLibDir) == "" || len(userBundles) == 0 {
+		return out
+	}
+
+	sysEntries := indexLibraryDir(sysLibDir, systemLibraryLocations, permErrors)
+	if len(sysEntries) == 0 {
+		return out
+	}
+
+	sysMatchedUserApps := make([][]int, len(sysEntries))
+	for j := range sysEntries {
+		if id, ok := normalizeLibraryIdentifier(sysEntries[j].Kind, sysEntries[j].Name); ok {
+			if isExcludedSystemOrFrameworkID(strings.ToLower(id)) {
+				continue
+			}
+		}
+		sysClaimed := false
+		for _, sb := range systemBundles {
+			if matchesBundle(sysEntries[j], sb) {
+				sysClaimed = true
+				break
+			}
+		}
+		if sysClaimed {
+			continue
+		}
+		for i, ub := range userBundles {
+			if matchesBundle(sysEntries[j], ub) {
+				sysMatchedUserApps[j] = append(sysMatchedUserApps[j], i)
+			}
+		}
+		if len(sysMatchedUserApps[j]) > 0 {
+			sysEntries[j].Claimed = true
+		}
+	}
+
+	measureEntrySizes(ctx, sysEntries, func(e *libraryEntry) bool {
+		return e.Claimed
+	}, permErrors)
+
+	for j := range sysEntries {
+		owners := sysMatchedUserApps[j]
+		if len(owners) == 0 {
+			continue
+		}
+		ent := sysEntries[j]
+		for _, u := range owners {
+			var sharedWith []string
+			if len(owners) >= 2 {
+				sharedWith = collectOtherOwnerNames(userBundles, owners, u)
+			} else if vOwners, shared := sharedVendorOwners(ent, userBundles[u], vendorApps); shared {
+				sharedWith = vOwners
+			}
+			out[u] = append(out[u], Artifact{
+				Path:       ent.Path,
+				Kind:       ent.Kind,
+				SizeBytes:  ent.SizeBytes,
+				SharedWith: sharedWith,
+			})
+		}
+	}
+	return out
+}
+
+func discoverBundles(dirs []string, isSystem bool, permErrors *atomic.Int64) ([]discoveredBundle, []discoveredBundle) {
 	var bundles []discoveredBundle
 	var extraSystem []discoveredBundle
 	seenPaths := make(map[string]struct{})
@@ -296,6 +632,9 @@ func discoverBundles(dirs []string, isSystem bool) ([]discoveredBundle, []discov
 	scanDir = func(dir string, depth int) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
+			if isPermissionError(err) && permErrors != nil {
+				permErrors.Add(1)
+			}
 			return
 		}
 		for _, entry := range entries {
@@ -352,6 +691,18 @@ func loadBundle(bundlePath, dirName string, isSystem bool) discoveredBundle {
 
 	var helperIDs []string
 	seenHelpers := make(map[string]struct{})
+	addHelperID := func(raw string) {
+		hid := strings.TrimSpace(raw)
+		if hid == "" {
+			return
+		}
+		lowerHID := strings.ToLower(hid)
+		if _, ok := seenHelpers[lowerHID]; !ok {
+			seenHelpers[lowerHID] = struct{}{}
+			helperIDs = append(helperIDs, hid)
+		}
+	}
+
 	for _, rel := range helperSubdirs {
 		subDir := filepath.Join(bundlePath, rel)
 		entries, rerr := os.ReadDir(subDir)
@@ -367,14 +718,34 @@ func loadBundle(bundlePath, dirName string, isSystem bool) discoveredBundle {
 			if herr != nil {
 				continue
 			}
-			hid := strings.TrimSpace(hMeta.BundleID)
-			if hid == "" {
+			addHelperID(hMeta.BundleID)
+		}
+	}
+
+	if entries, rerr := os.ReadDir(filepath.Join(bundlePath, "Contents", "Library", "LaunchServices")); rerr == nil {
+		for _, entry := range entries {
+			eName := entry.Name()
+			if reverseDNSRegex.MatchString(eName) {
+				addHelperID(eName)
+			}
+		}
+	}
+	for _, rel := range []string{
+		filepath.Join("Contents", "Library", "LaunchDaemons"),
+		filepath.Join("Contents", "Library", "LaunchAgents"),
+	} {
+		entries, rerr := os.ReadDir(filepath.Join(bundlePath, rel))
+		if rerr != nil {
+			continue
+		}
+		for _, entry := range entries {
+			eName := entry.Name()
+			if len(eName) <= len(".plist") || !strings.HasSuffix(strings.ToLower(eName), ".plist") {
 				continue
 			}
-			lowerHID := strings.ToLower(hid)
-			if _, ok := seenHelpers[lowerHID]; !ok {
-				seenHelpers[lowerHID] = struct{}{}
-				helperIDs = append(helperIDs, hid)
+			stemID := eName[:len(eName)-len(".plist")]
+			if reverseDNSRegex.MatchString(stemID) {
+				addHelperID(stemID)
 			}
 		}
 	}
@@ -385,6 +756,7 @@ func loadBundle(bundlePath, dirName string, isSystem bool) discoveredBundle {
 		Display:    meta.DisplayName,
 		BundleName: meta.Name,
 		BundleID:   strings.TrimSpace(meta.BundleID),
+		Executable: strings.TrimSpace(meta.Executable),
 		HelperIDs:  helperIDs,
 		Version:    strings.TrimSpace(meta.ShortVersion),
 		Path:       bundlePath,
@@ -392,16 +764,18 @@ func loadBundle(bundlePath, dirName string, isSystem bool) discoveredBundle {
 	}
 }
 
-func indexLibraryEntries(homeDir string) []libraryEntry {
-	if homeDir == "" {
+func indexLibraryDir(libRoot string, locs []libraryLocation, permErrors *atomic.Int64) []libraryEntry {
+	if strings.TrimSpace(libRoot) == "" {
 		return nil
 	}
-	libRoot := filepath.Join(homeDir, "Library")
 	var out []libraryEntry
-	for _, loc := range libraryLocations {
+	for _, loc := range locs {
 		dirPath := filepath.Join(libRoot, loc.RelPath)
 		entries, err := os.ReadDir(dirPath)
 		if err != nil {
+			if isPermissionError(err) && permErrors != nil {
+				permErrors.Add(1)
+			}
 			continue
 		}
 		for _, entry := range entries {
@@ -412,6 +786,9 @@ func indexLibraryEntries(homeDir string) []libraryEntry {
 			fullPath := filepath.Join(dirPath, name)
 			meta, lerr := fsutil.Lstat(fullPath)
 			if lerr != nil {
+				if isPermissionError(lerr) && permErrors != nil {
+					permErrors.Add(1)
+				}
 				continue
 			}
 			out = append(out, libraryEntry{
@@ -447,6 +824,15 @@ func matchesBundle(ent libraryEntry, b discoveredBundle) bool {
 			ln == bid+".binarycookies" ||
 			(strings.HasPrefix(ln, bid+".") && strings.HasSuffix(ln, ".plist")) {
 			return true
+		}
+	}
+
+	if ent.Kind == "Group Containers" {
+		for _, g := range b.AppGroups {
+			lg := strings.ToLower(strings.TrimSpace(g))
+			if lg != "" && ln == lg {
+				return true
+			}
 		}
 	}
 
@@ -546,11 +932,24 @@ func matchesAnyInstalledID(lowerID string, installedIDs map[string]struct{}) boo
 	return false
 }
 
-func measureEntrySizes(ctx context.Context, entries []libraryEntry, pred func(*libraryEntry) bool) {
+func measureEntrySizes(ctx context.Context, entries []libraryEntry, pred func(*libraryEntry) bool, permErrors *atomic.Int64) {
+	measureEntriesByIndex(ctx, entries, func(i int) bool {
+		return pred(&entries[i])
+	}, permErrors)
+}
+
+func measureIndices(ctx context.Context, entries []libraryEntry, idxMap map[int]string, permErrors *atomic.Int64) {
+	measureEntriesByIndex(ctx, entries, func(i int) bool {
+		_, ok := idxMap[i]
+		return ok
+	}, permErrors)
+}
+
+func measureEntriesByIndex(ctx context.Context, entries []libraryEntry, pred func(int) bool, permErrors *atomic.Int64) {
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 6)
 	for i := range entries {
-		if entries[i].Measured || !pred(&entries[i]) {
+		if entries[i].Measured || !pred(i) {
 			continue
 		}
 		wg.Add(1)
@@ -562,42 +961,32 @@ func measureEntrySizes(ctx context.Context, entries []libraryEntry, pred func(*l
 			case <-ctx.Done():
 				return
 			}
-			entries[idx].SizeBytes = measureDirOrFile(ctx, entries[idx].Path)
+			entries[idx].SizeBytes = measureDirOrFile(ctx, entries[idx].Path, permErrors)
 			entries[idx].Measured = true
 		}(i)
 	}
 	wg.Wait()
 }
 
-func measureIndices(ctx context.Context, entries []libraryEntry, idxMap map[int]string) {
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, 6)
-	for idx := range idxMap {
-		if entries[idx].Measured {
-			continue
-		}
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-			entries[i].SizeBytes = measureDirOrFile(ctx, entries[i].Path)
-			entries[i].Measured = true
-		}(idx)
-	}
-	wg.Wait()
-}
-
-func measureDirOrFile(ctx context.Context, path string) int64 {
+func measureDirOrFile(ctx context.Context, path string, permErrors *atomic.Int64) int64 {
 	res, err := scanner.Scan(ctx, path, scanner.ScanOptions{Workers: 2})
-	if err != nil || res.Root == nil {
+	if err != nil {
+		if isPermissionError(err) && permErrors != nil {
+			permErrors.Add(1)
+		}
 		return 0
 	}
+	if res == nil || res.Root == nil {
+		return 0
+	}
+	if res.PermissionErrors > 0 && permErrors != nil {
+		permErrors.Add(res.PermissionErrors)
+	}
 	return res.Root.AllocatedBytes
+}
+
+func isPermissionError(err error) bool {
+	return os.IsPermission(err) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES)
 }
 
 func sortArtifacts(arts []Artifact) {

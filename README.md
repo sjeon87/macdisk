@@ -10,7 +10,7 @@
 - **Mac and Developer Cache Cleaner**: Scans Xcode, Homebrew, npm, pnpm, Yarn, Bun, pip, uv, PDM, and Pipenv caches. Scans Cargo, Go, Gradle, CocoaPods, Playwright, Dart pub, ccache, Lima, and Colima caches. Also scans User Logs, User Caches, and Trash without duplicate counts. Checks active owner processes and Chromium `SingletonLock` files before cleaning. Includes an APFS Snapshots & Purgeable Space sub-view (`v`).
 - **Large and Old File Finder**: Filters files by minimum size and age. Ranks files by size, age, or stale score. Skips offloaded iCloud placeholders by default.
 - **Duplicate File Finder**: Compares files through a four-stage pipeline (file size, partial hash, and full SHA-256 hash). Skips hardlinks, symlinks, and offloaded iCloud placeholders.
-- **App Uninstaller and Leftover Cleaner**: Reads `Info.plist` files to link `/Applications` and `~/Applications` bundles with `~/Library` data. Identifies orphaned reverse-DNS folders from deleted apps.
+- **App Uninstaller and Leftover Cleaner**: Reads `Info.plist` files and App Group entitlements to link `/Applications` and `~/Applications` bundles with `~/Library` data. Protects data shared across multiple apps or vendor suites as read-only. Shows `/Library` system artifacts as read-only locations for manual review. Checks running app processes before removal and counts permission errors for Full Disk Access. Identifies orphaned reverse-DNS folders from deleted apps.
 - **AI Agent Session Analyzer and Local Models**: Inspects Codex, Antigravity, Gemini CLI, Hermes, Claude Code, OpenCode, Windsurf, Cursor, Claude Desktop, Copilot, and Pi directories. Separates cleanable sessions, caches, logs, and snapshots from protected databases and config files. Press `v` to inspect local AI and LLM model weights across Ollama, Hugging Face, LM Studio, MLX, and PyTorch Hub. Also inspects vLLM and Whisper stores with shared-blob protection for Ollama.
 - **Dev Tools Tab**: Runs the built-in optimize and prune commands of developer tools and skips active owner tools unless allowed. The catalog has 38 commands in four groups:
   - Package managers: Homebrew, npm, pnpm, Yarn, Bun, pip, uv, PDM, Pipenv, Conda (also Mamba and Micromamba), RubyGems, Composer, CocoaPods, mise, and Nix.
@@ -104,7 +104,9 @@ Run `./bin/macdisk --help` to inspect all options.
 ./bin/macdisk apps
 ./bin/macdisk apps --leftovers
 ./bin/macdisk apps inspect com.example.App
+./bin/macdisk apps inspect /Applications/Sample.app
 ./bin/macdisk apps remove com.example.App --data-only --dry-run
+./bin/macdisk apps remove Sample /Applications/Other.app --allow-active --dry-run
 
 # Inspect and clean AI agent sessions, caches, logs, and snapshots
 ./bin/macdisk agents
@@ -141,11 +143,11 @@ Run `./bin/macdisk --help` to inspect all options.
 
 ## Safety Model
 
-1. **Move to Trash by Default**: Cleanup actions move files to the macOS Trash through `/usr/bin/trash` or Finder AppleScript.
+1. **Move to Trash by Default**: Cleanup actions move files to the macOS Trash through `/usr/bin/trash` or Finder AppleScript. If `/usr/bin/trash` fails with a permission error in an interactive terminal, `macdisk` calls Finder for macOS authentication.
 2. **Permanent Delete Confirmation**: Permanent deletion requires `--permanent` in the CLI or typing `DELETE` in the TUI dialog.
 3. **Protected Paths**: `SafeDeleter` rejects `/`, `/System`, `/Applications`, `/Library`, `/Users`, `/usr`, `/bin`, `/sbin`, `/etc`, `/var`, `/dev`, `/Volumes`, top-level user directories (`~`, `~/Library`, `~/Desktop`, `~/Documents`, `~/Downloads`, `~/Pictures`, `~/Movies`, `~/Music`, `~/.Trash`), credential directories (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/Library/Keychains`), `.env*` secret files, package manager credentials (`.npmrc`, `.yarnrc`, `.pypirc`, `.netrc`), Finder favorites (`FavoriteItems.sfl*`), and `.git`, `.vscode`, `.idea`, or `.zed` paths outside Trash.
 4. **Offloaded iCloud Protection**: Scanners detect `SF_DATALESS` placeholders. Duplicate hashing, default large-file searches, installer ZIP checks, and local model sizing skip them so macOS does not download offloaded files.
-5. **Active-Process and Lock Guards**: Cache and dev-tool cleaners skip targets owned by running tools or Chromium browsers holding an active `SingletonLock`, unless you pass `--allow-active`.
+5. **Active-Process and Lock Guards**: Cache, dev-tool, and app cleaners skip running apps, running tools, or Chromium browsers holding a `SingletonLock` unless you pass `--allow-active`. In the TUI, selecting a running app shows a warning dialog before removal.
 6. **Full Disk Access**: macOS restricts access to protected user folders such as `~/Library/Mail` and `~/Library/Messages`. `macdisk` counts permission errors and continues scanning. Grant Full Disk Access to your terminal application in System Settings if you need complete coverage.
 
 ## Dev Tool Command Kinds

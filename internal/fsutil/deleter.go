@@ -39,42 +39,132 @@ type Backend interface {
 	PermanentDelete(ctx context.Context, path string) error
 }
 
+const finderAuthTimeout = 90 * time.Second
+
 // MacBackend runs native macOS trash and filesystem removal commands.
-type MacBackend struct{}
+type MacBackend struct {
+	DisableFinderFallback       bool
+	AllowNonInteractiveFallback bool
+	hasTrash                    func() bool
+	runTrash                    func(ctx context.Context, absPath string) (string, error)
+	runFinder                   func(ctx context.Context, absPath string) (string, error)
+	isInteractive               func() bool
+}
+
+func (b MacBackend) trashAvailable() bool {
+	if b.hasTrash != nil {
+		return b.hasTrash()
+	}
+	_, err := os.Stat("/usr/bin/trash")
+	return err == nil
+}
+
+func (b MacBackend) interactive() bool {
+	if b.isInteractive != nil {
+		return b.isInteractive()
+	}
+	return isInteractiveTerminal()
+}
+
+func (b MacBackend) execTrash(ctx context.Context, absPath string) (string, error) {
+	if b.runTrash != nil {
+		return b.runTrash(ctx, absPath)
+	}
+	// Pass -s so /usr/bin/trash returns a non-zero exit code on failure.
+	// Do not pass "--" because /usr/bin/trash treats "--" as a filename.
+	cmd := exec.CommandContext(ctx, "/usr/bin/trash", "-s", absPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return strings.TrimSpace(stderr.String()), err
+}
+
+func (b MacBackend) execFinder(ctx context.Context, absPath string) (string, error) {
+	if b.runFinder != nil {
+		return b.runFinder(ctx, absPath)
+	}
+	script := "on run argv\ntell application \"Finder\" to delete POSIX file (item 1 of argv)\nend run"
+	cmd := exec.CommandContext(ctx, "osascript", "-e", script, absPath)
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	return strings.TrimSpace(stderr.String()), err
+}
+
+func isTrashPermissionError(msg string, err error) bool {
+	if os.IsPermission(err) {
+		return true
+	}
+	lower := strings.ToLower(msg)
+	needles := []string{
+		"code=513",
+		"code=-5000",
+		"code=-54",
+		"nsposixerrordomain code=1",
+		"nsposixerrordomain code=13",
+		"afpaccessdenied",
+		"permission denied",
+		"operation not permitted",
+		"don't have permission",
+		"don\u2019t have permission",
+		"insufficient access privileges",
+		"not authorized",
+	}
+	for _, n := range needles {
+		if strings.Contains(lower, n) {
+			return true
+		}
+	}
+	return false
+}
 
 // Trash moves path to the macOS Trash folder.
-func (MacBackend) Trash(ctx context.Context, path string) error {
+func (b MacBackend) Trash(ctx context.Context, path string) error {
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		return err
 	}
 
-	if _, statErr := os.Stat("/usr/bin/trash"); statErr == nil {
-		// Pass -s so /usr/bin/trash returns a non-zero exit code on failure.
-		// Do not pass "--" because /usr/bin/trash treats "--" as a filename.
-		cmd := exec.CommandContext(ctx, "/usr/bin/trash", "-s", absPath)
-		var stderr bytes.Buffer
-		cmd.Stderr = &stderr
-		if err := cmd.Run(); err != nil {
-			msg := strings.TrimSpace(stderr.String())
-			if msg == "" {
-				return fmt.Errorf("move to trash failed for %s: %w", absPath, err)
-			}
-			return fmt.Errorf("move to trash failed for %s: %s", absPath, msg)
+	if b.trashAvailable() {
+		msg, runErr := b.execTrash(ctx, absPath)
+		if runErr == nil {
+			return nil
 		}
-		return nil
+		if !b.DisableFinderFallback && isTrashPermissionError(msg, runErr) {
+			if b.AllowNonInteractiveFallback || b.interactive() {
+				finderCtx := ctx
+				if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+					var cancel context.CancelFunc
+					finderCtx, cancel = context.WithTimeout(ctx, finderAuthTimeout)
+					defer cancel()
+				}
+				fMsg, fErr := b.execFinder(finderCtx, absPath)
+				if fErr == nil {
+					return nil
+				}
+				if fMsg == "" {
+					return fmt.Errorf("osascript trash failed for %s: %w", absPath, fErr)
+				}
+				return fmt.Errorf("osascript trash failed for %s: %s", absPath, fMsg)
+			}
+			detail := msg
+			if detail == "" {
+				detail = runErr.Error()
+			}
+			return fmt.Errorf("move to trash failed for %s: permission denied. Run in an interactive terminal for Finder authentication. %s", absPath, detail)
+		}
+		if msg == "" {
+			return fmt.Errorf("move to trash failed for %s: %w", absPath, runErr)
+		}
+		return fmt.Errorf("move to trash failed for %s: %s", absPath, msg)
 	}
 
-	script := "on run argv\ntell application \"Finder\" to delete POSIX file (item 1 of argv)\nend run"
-	cmd := exec.CommandContext(ctx, "osascript", "-e", script, absPath)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			return fmt.Errorf("osascript trash failed for %s: %w", absPath, err)
+	fMsg, fErr := b.execFinder(ctx, absPath)
+	if fErr != nil {
+		if fMsg == "" {
+			return fmt.Errorf("osascript trash failed for %s: %w", absPath, fErr)
 		}
-		return fmt.Errorf("osascript trash failed for %s: %s", absPath, msg)
+		return fmt.Errorf("osascript trash failed for %s: %s", absPath, fMsg)
 	}
 	return nil
 }

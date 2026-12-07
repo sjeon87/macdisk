@@ -26,6 +26,9 @@ type appChecklistItem struct {
 	Kind      string
 	SizeBytes int64
 	IsBundle  bool
+	ReadOnly  bool
+	Badge     string
+	Note      string
 }
 
 type appsModel struct {
@@ -99,7 +102,7 @@ func (a *appsModel) currentChecklist() []appChecklistItem {
 		return nil
 	}
 	appInfo := a.result.Apps[a.listCursor]
-	items := make([]appChecklistItem, 0, 1+len(appInfo.Artifacts))
+	items := make([]appChecklistItem, 0, 1+len(appInfo.Artifacts)+len(appInfo.SharedArtifacts)+len(appInfo.SystemArtifacts))
 	items = append(items, appChecklistItem{
 		Path:      appInfo.BundlePath,
 		Kind:      "App Bundle",
@@ -111,6 +114,34 @@ func (a *appsModel) currentChecklist() []appChecklistItem {
 			Path:      art.Path,
 			Kind:      art.Kind,
 			SizeBytes: art.SizeBytes,
+		})
+	}
+	for _, art := range appInfo.SharedArtifacts {
+		note := "shared data"
+		if len(art.SharedWith) > 0 {
+			note = "shared with " + strings.Join(art.SharedWith, ", ")
+		}
+		items = append(items, appChecklistItem{
+			Path:      art.Path,
+			Kind:      art.Kind,
+			SizeBytes: art.SizeBytes,
+			ReadOnly:  true,
+			Badge:     "[SHARED]",
+			Note:      note,
+		})
+	}
+	for _, art := range appInfo.SystemArtifacts {
+		note := "admin review only"
+		if len(art.SharedWith) > 0 {
+			note = "admin review, shared with " + strings.Join(art.SharedWith, ", ")
+		}
+		items = append(items, appChecklistItem{
+			Path:      art.Path,
+			Kind:      art.Kind,
+			SizeBytes: art.SizeBytes,
+			ReadOnly:  true,
+			Badge:     "[SYSTEM]",
+			Note:      note,
 		})
 	}
 	return items
@@ -133,6 +164,9 @@ func (a *appsModel) allCheckedTargets() []DeleteTarget {
 
 	collect := func(items []appChecklistItem) {
 		for _, it := range items {
+			if it.ReadOnly {
+				continue
+			}
 			if a.checked[it.Path] && !seen[it.Path] {
 				seen[it.Path] = true
 				out = append(out, DeleteTarget{
@@ -161,6 +195,9 @@ func (a *appsModel) allCheckedTargets() []DeleteTarget {
 		return out
 	}
 	for _, it := range a.currentChecklist() {
+		if it.ReadOnly {
+			continue
+		}
 		out = append(out, DeleteTarget{
 			Path:  it.Path,
 			Label: it.Kind,
@@ -168,6 +205,54 @@ func (a *appsModel) allCheckedTargets() []DeleteTarget {
 		})
 	}
 	return out
+}
+
+func (a *appsModel) activeWarningForTargets(targets []DeleteTarget, checker fsutil.ActiveChecker) string {
+	if a.result == nil || len(targets) == 0 {
+		return ""
+	}
+	targetSet := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		targetSet[t.Path] = true
+	}
+
+	var activeApps []string
+	for _, ap := range a.result.Apps {
+		matched := targetSet[ap.BundlePath]
+		if !matched {
+			for _, art := range ap.Artifacts {
+				if targetSet[art.Path] {
+					matched = true
+					break
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+
+		var active bool
+		var reason string
+		if checker != nil {
+			reason, active = apps.ActiveAppReason(ap, checker)
+		} else if ap.Active {
+			active = true
+			reason = ap.ActiveReason
+		}
+		if !active {
+			continue
+		}
+
+		label := format.SanitizeDisplay(ap.Name)
+		if reason != "" {
+			label = fmt.Sprintf("%s (%s)", label, format.SanitizeDisplay(reason))
+		}
+		activeApps = append(activeApps, label)
+	}
+	if len(activeApps) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("Active app running: %s. Quit it before removal.", strings.Join(activeApps, ", "))
 }
 
 func (a *appsModel) applyDelete(succeeded []DeleteTarget) {
@@ -274,7 +359,16 @@ func (a *appsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
 		}
 		if a.focusArtifacts {
 			if a.artifactCursor >= 0 && a.artifactCursor < len(items) {
-				p := items[a.artifactCursor].Path
+				it := items[a.artifactCursor]
+				if it.ReadOnly {
+					if it.Badge == "[SYSTEM]" {
+						app.setToast("System artifacts require manual admin removal.", false)
+					} else {
+						app.setToast("Shared data is protected and cannot be selected.", false)
+					}
+					return nil
+				}
+				p := it.Path
 				if a.checked[p] {
 					delete(a.checked, p)
 				} else {
@@ -283,13 +377,24 @@ func (a *appsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
 			}
 		} else {
 			allChecked := true
+			hasSelectable := false
 			for _, it := range items {
+				if it.ReadOnly {
+					continue
+				}
+				hasSelectable = true
 				if !a.checked[it.Path] {
 					allChecked = false
 					break
 				}
 			}
+			if !hasSelectable {
+				return nil
+			}
 			for _, it := range items {
+				if it.ReadOnly {
+					continue
+				}
 				if allChecked {
 					delete(a.checked, it.Path)
 				} else {
@@ -299,25 +404,36 @@ func (a *appsModel) update(msg tea.KeyMsg, bodyHeight int, app *Model) tea.Cmd {
 		}
 	case "c":
 		items := a.currentChecklist()
+		selectedCount := 0
 		for _, it := range items {
-			if it.IsBundle {
+			if it.IsBundle || it.ReadOnly {
 				delete(a.checked, it.Path)
 			} else {
 				a.checked[it.Path] = true
+				selectedCount++
 			}
 		}
-		app.setToast("Selected Library data only for this app.", false)
+		if selectedCount == 0 {
+			app.setToast("No removable Library data for this app.", false)
+		} else {
+			app.setToast("Selected Library data only for this app.", false)
+		}
 	case "u":
 		a.checked = make(map[string]bool)
 	case "d":
 		targets := a.allCheckedTargets()
 		if len(targets) > 0 {
-			app.openDeleteModal(fsutil.ModeTrash, "apps", "Move App Items to Trash", "", targets)
+			warn := a.activeWarningForTargets(targets, app.cfg.ActiveCheck)
+			app.openDeleteModal(fsutil.ModeTrash, "apps", "Move App Items to Trash", warn, targets)
 		}
 	case "D":
 		targets := a.allCheckedTargets()
 		if len(targets) > 0 {
-			app.openDeleteModal(fsutil.ModePermanent, "apps", "Delete App Items Permanently", "Permanent delete removes app files without using Trash.", targets)
+			warn := "Permanent delete removes app files without using Trash."
+			if activeWarn := a.activeWarningForTargets(targets, app.cfg.ActiveCheck); activeWarn != "" {
+				warn = activeWarn + " " + warn
+			}
+			app.openDeleteModal(fsutil.ModePermanent, "apps", "Delete App Items Permanently", warn, targets)
 		}
 	case "r":
 		return app.withVolumeRefresh(app.startAppsScan())
@@ -368,13 +484,19 @@ func (a *appsModel) view(width, height int, spin spinner.Model) string {
 		checkedBytes += it.Bytes
 	}
 
+	permText := ""
+	if a.result != nil && a.result.PermissionErrors > 0 {
+		permText = fmt.Sprintf(" | PermErr: %d", a.result.PermissionErrors)
+	}
+
 	topLeft := titleStyle.Render("Apps & Leftovers: " + modeName)
 	topRight := mutedStyle.Render(fmt.Sprintf(
-		"Apps: %d | Orphans: %d (v: switch) | Checked: %d (%s)",
+		"Apps: %d | Orphans: %d (v: switch) | Checked: %d (%s)%s",
 		appCount,
 		orphanCount,
 		checkedCount,
 		format.FormatBytes(checkedBytes),
+		permText,
 	))
 	topLine := joinLeftRight(topLeft, topRight, width)
 
@@ -443,7 +565,7 @@ func (a *appsModel) renderListPane(w, h int) string {
 		items := a.checklistForIndex(i)
 		checkedAny := false
 		for _, it := range items {
-			if a.checked[it.Path] {
+			if !it.ReadOnly && a.checked[it.Path] {
 				checkedAny = true
 				break
 			}
@@ -455,6 +577,7 @@ func (a *appsModel) renderListPane(w, h int) string {
 		var name string
 		var count int
 		var total int64
+		var isActiveApp bool
 		if a.subMode == modeOrphanLeftovers {
 			o := a.result.Orphans[i]
 			name = o.Identifier
@@ -465,9 +588,20 @@ func (a *appsModel) renderListPane(w, h int) string {
 			name = ap.Name
 			count = len(ap.Artifacts)
 			total = ap.TotalSize
+			isActiveApp = ap.Active
 		}
 
-		namePad := padRightWidth(format.TruncateEnd(name, nameW), nameW)
+		var namePad string
+		if isActiveApp {
+			if nameW >= 10 {
+				tagged := format.TruncateEnd(name, nameW-6) + " [RUN]"
+				namePad = padRightWidth(format.TruncateEnd(tagged, nameW), nameW)
+			} else {
+				namePad = padRightWidth(format.TruncateEnd(name+" [RUN]", nameW), nameW)
+			}
+		} else {
+			namePad = padRightWidth(format.TruncateEnd(name, nameW), nameW)
+		}
 		totalStr := format.FormatBytes(total)
 		var row string
 		if isSel {
@@ -504,6 +638,9 @@ func (a *appsModel) renderArtifactsPane(w, h int) string {
 	} else {
 		ap := a.result.Apps[a.listCursor]
 		heading = titleStyle.Render(format.SanitizeDisplay(ap.Name)) + " " + mutedStyle.Render(format.SanitizeDisplay(ap.BundleID))
+		if ap.Active {
+			heading += " " + badgeTrashStyle.Render("[ACTIVE]")
+		}
 	}
 	heading = ansi.Truncate(heading, w, "…")
 
@@ -524,21 +661,76 @@ func (a *appsModel) renderArtifactsPane(w, h int) string {
 	for i := a.artifactScroll; i < end; i++ {
 		it := items[i]
 		isActiveSel := i == a.artifactCursor && a.focusArtifacts
-		mark := RenderCheckedMark(a.checked[it.Path], isActiveSel)
-		kindPad := padRightWidth(format.TruncateEnd(it.Kind, kindW), kindW)
-		pathPad := padRightWidth(format.TruncateMiddle(it.Path, pathW), pathW)
+		var mark string
+		if it.ReadOnly {
+			if isActiveSel {
+				mark = selectedRowStyle.Render("[-]")
+			} else {
+				mark = mutedStyle.Render("[-]")
+			}
+		} else {
+			mark = RenderCheckedMark(a.checked[it.Path], isActiveSel)
+		}
+
+		kindCell := renderArtifactKindCell(it, kindW, isActiveSel)
+		pathPad := padRightWidth(formatArtifactPathDisplay(it, pathW), pathW)
 		sizeStr := format.FormatBytes(it.SizeBytes)
 
 		var row string
 		if isActiveSel {
-			row = mark + selectedRowStyle.Render(fmt.Sprintf(" %s %s %10s", kindPad, pathPad, sizeStr))
+			row = mark + selectedRowStyle.Render(" ") + kindCell + selectedRowStyle.Render(fmt.Sprintf(" %s %10s", pathPad, sizeStr))
 		} else {
-			row = fmt.Sprintf("%s %s %s %10s", mark, kindPad, pathPad, sizeStr)
-			if i == a.artifactCursor {
-				row = normalTextStyle.Render(row)
+			tail := fmt.Sprintf(" %s %10s", pathPad, sizeStr)
+			if it.ReadOnly {
+				tail = mutedStyle.Render(tail)
+			} else if i == a.artifactCursor {
+				tail = normalTextStyle.Render(tail)
 			}
+			row = mark + " " + kindCell + tail
 		}
 		lines = append(lines, RenderFullWidthRow(w, isActiveSel, row))
 	}
 	return strings.Join(lines, "\n")
+}
+
+func renderArtifactKindCell(it appChecklistItem, kindW int, selected bool) string {
+	if it.Badge == "" {
+		kindPad := padRightWidth(format.TruncateEnd(it.Kind, kindW), kindW)
+		if selected {
+			return selectedRowStyle.Render(kindPad)
+		}
+		return kindPad
+	}
+
+	badgeSt := badgeCautionStyle
+	if it.Badge == "[SYSTEM]" {
+		badgeSt = mutedStyle
+	}
+	if selected {
+		badgeSt = badgeSt.Background(colorSelectedBg)
+	}
+
+	badgeW := format.DisplayWidth(it.Badge)
+	remW := maxInt(0, kindW-badgeW-1)
+	rest := padRightWidth(format.TruncateEnd(it.Kind, remW), remW)
+	restSt := mutedStyle
+	if selected {
+		restSt = selectedRowStyle
+	}
+	return badgeSt.Render(it.Badge) + restSt.Render(" "+rest)
+}
+
+func formatArtifactPathDisplay(it appChecklistItem, pathW int) string {
+	if !it.ReadOnly || it.Note == "" || pathW < 28 {
+		return format.TruncateMiddle(it.Path, pathW)
+	}
+	maxNote := pathW / 3
+	if maxNote < 12 {
+		maxNote = 12
+	}
+	noteText := format.TruncateEnd(it.Note, maxNote-3)
+	noteSuffix := " (" + noteText + ")"
+	pathBudget := maxInt(8, pathW-format.DisplayWidth(noteSuffix))
+	combined := format.TruncateMiddle(it.Path, pathBudget) + noteSuffix
+	return format.TruncateEnd(combined, pathW)
 }

@@ -457,6 +457,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.apps.setResult(msg.Result, msg.Err)
+		if msg.Err == nil && msg.Result != nil && msg.Result.PermissionErrors > 0 {
+			m.setToast(fmt.Sprintf("Skipped %d restricted locations. Grant Full Disk Access if needed.", msg.Result.PermissionErrors), false)
+		}
 		return m, nil
 
 	case agentsScanDoneMsg:
@@ -870,7 +873,7 @@ func (m *Model) openDeleteModal(mode fsutil.DeleteMode, tag, title, warning stri
 	if mode == fsutil.ModePermanent {
 		m.modal.OpenPermanent(tag, title, warning, targets)
 	} else {
-		m.modal.OpenTrash(tag, title, targets)
+		m.modal.OpenTrashWithWarning(tag, title, warning, targets)
 	}
 }
 
@@ -1044,6 +1047,9 @@ func (m *Model) startAppsScan() tea.Cmd {
 	m.apps.scanning = true
 	m.apps.scanErr = ""
 	cfg := m.cfg.AppConfig
+	if cfg.ActiveCheck == nil {
+		cfg.ActiveCheck = m.cfg.ActiveCheck
+	}
 	return func() tea.Msg {
 		res, err := apps.Scan(ctx, cfg)
 		return appsScanDoneMsg{Result: res, Err: err, Gen: gen}

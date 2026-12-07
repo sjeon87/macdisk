@@ -21,6 +21,11 @@ type ActiveChecker interface {
 	ActiveBrowserLock(appSupportDir string) (bool, string)
 }
 
+// BundleActiveChecker reports whether a running process runs inside an app bundle path.
+type BundleActiveChecker interface {
+	ActiveBundle(bundlePath string) (string, bool)
+}
+
 // NoopActiveChecker never reports active processes or locks. Tests use it for isolation.
 type NoopActiveChecker struct{}
 
@@ -34,6 +39,11 @@ func (NoopActiveChecker) ActiveBrowserLock(string) (bool, string) {
 	return false, ""
 }
 
+// ActiveBundle returns false for all bundle paths.
+func (NoopActiveChecker) ActiveBundle(string) (string, bool) {
+	return "", false
+}
+
 const processCacheTTL = 2 * time.Second
 
 // ProcessActiveChecker inspects running processes via ps and Chromium SingletonLock symlinks.
@@ -41,6 +51,7 @@ type ProcessActiveChecker struct {
 	mu       sync.Mutex
 	cachedAt time.Time
 	procs    map[string]struct{}
+	paths    []string
 	runPS    func() ([]byte, error)
 	nowFn    func() time.Time
 	killFn   func(pid int) error
@@ -70,7 +81,7 @@ func (c *ProcessActiveChecker) ActiveProcess(names []string) (string, bool) {
 	if c == nil || len(names) == 0 {
 		return "", false
 	}
-	procs := c.snapshotProcesses()
+	procs, _ := c.snapshotProcesses()
 	for _, name := range names {
 		trimmed := strings.TrimSpace(name)
 		if trimmed == "" {
@@ -83,7 +94,33 @@ func (c *ProcessActiveChecker) ActiveProcess(names []string) (string, bool) {
 	return "", false
 }
 
-func (c *ProcessActiveChecker) snapshotProcesses() map[string]struct{} {
+// ActiveBundle returns the running process basename if a command runs inside bundlePath.
+func (c *ProcessActiveChecker) ActiveBundle(bundlePath string) (string, bool) {
+	trimmed := strings.TrimSpace(bundlePath)
+	if c == nil || trimmed == "" {
+		return "", false
+	}
+	clean := filepath.Clean(trimmed)
+	candidates := []string{clean}
+	if resolved, err := filepath.EvalSymlinks(clean); err == nil && resolved != clean {
+		candidates = append(candidates, resolved)
+	}
+
+	_, paths := c.snapshotProcesses()
+	for _, p := range paths {
+		for _, cand := range candidates {
+			if cand == "/" || cand == "." {
+				continue
+			}
+			if p == cand || strings.HasPrefix(p, cand+"/") {
+				return filepath.Base(p), true
+			}
+		}
+	}
+	return "", false
+}
+
+func (c *ProcessActiveChecker) snapshotProcesses() (map[string]struct{}, []string) {
 	nowFn := c.nowFn
 	if nowFn == nil {
 		nowFn = time.Now
@@ -98,36 +135,39 @@ func (c *ProcessActiveChecker) snapshotProcesses() map[string]struct{} {
 
 	now := nowFn()
 	if c.procs != nil && now.Sub(c.cachedAt) < processCacheTTL {
-		return c.procs
+		return c.procs, c.paths
 	}
 
 	out, err := runPS()
 	if err != nil {
 		if c.procs != nil {
-			return c.procs
+			return c.procs, c.paths
 		}
-		return nil
+		return nil, nil
 	}
 
-	parsed := parseProcessBasenames(out)
+	parsed, paths := parseProcessSnapshot(out)
 	c.procs = parsed
+	c.paths = paths
 	c.cachedAt = now
-	return parsed
+	return parsed, paths
 }
 
-func parseProcessBasenames(out []byte) map[string]struct{} {
+func parseProcessSnapshot(out []byte) (map[string]struct{}, []string) {
 	procs := make(map[string]struct{})
+	var paths []string
 	for _, line := range strings.Split(string(out), "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" {
 			continue
 		}
+		paths = append(paths, filepath.Clean(trimmed))
 		base := filepath.Base(trimmed)
 		if base != "" && base != "." && base != "/" {
 			procs[base] = struct{}{}
 		}
 	}
-	return procs
+	return procs, paths
 }
 
 // ActiveBrowserLock reads SingletonLock in appSupportDir and checks whether the owning PID runs.

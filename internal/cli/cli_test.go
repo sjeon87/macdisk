@@ -770,3 +770,125 @@ func TestCLINewReclaimersFixtures(t *testing.T) {
 		t.Fatalf("unexpected snapshots thin dry-run: %+v err=%v", thinRep, err)
 	}
 }
+
+func TestCLIAppsSharedSystemPathsMultiAndActive(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	appDir := filepath.Join(root, "Applications")
+	sysLib := filepath.Join(root, "SystemLibrary")
+
+	writeBundle := func(name, id, exe string) string {
+		b := filepath.Join(appDir, name+".app")
+		writeTestPlist(t, filepath.Join(b, "Contents", "Info.plist"), apps.BundleMeta{
+			BundleID:   id,
+			Name:       name,
+			Executable: exe,
+		})
+		if err := os.WriteFile(filepath.Join(b, "Contents", "bin"), make([]byte, 4096), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+
+	appABundle := writeBundle("AppA", "com.suite.AppA", "AppA")
+	appBBundle := writeBundle("AppB", "com.suite.AppB", "AppB")
+	appCBundle := writeBundle("AppC", "com.other.AppC", "AppC")
+
+	writeData := func(p string) {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, make([]byte, 4096), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	appAPref := filepath.Join(home, "Library", "Preferences", "com.suite.AppA.plist")
+	appBPref := filepath.Join(home, "Library", "Preferences", "com.suite.AppB.plist")
+	appCPref := filepath.Join(home, "Library", "Preferences", "com.other.AppC.plist")
+	sharedGroup := filepath.Join(home, "Library", "Group Containers", "group.com.suite")
+	sysDaemon := filepath.Join(sysLib, "LaunchDaemons", "com.suite.AppA.plist")
+
+	writeData(appAPref)
+	writeData(appBPref)
+	writeData(appCPref)
+	writeData(filepath.Join(sharedGroup, "shared.db"))
+	writeData(sysDaemon)
+
+	checker := cliMockActiveChecker{
+		procs: map[string]bool{"AppC": true},
+	}
+	backend := &cliMockBackend{}
+	deleter := fsutil.NewSafeDeleter(backend, home, "")
+	appCfg := apps.Config{
+		HomeDir:          home,
+		AppDirs:          []string{appDir},
+		SystemLibraryDir: sysLib,
+		AppGroupsReader: func(_ context.Context, bundlePath string) ([]string, error) {
+			if bundlePath == appABundle || bundlePath == appBBundle {
+				return []string{"group.com.suite"}, nil
+			}
+			return nil, nil
+		},
+	}
+	deps := AppDeps{
+		HomeDir:     home,
+		Deleter:     deleter,
+		AppConfig:   &appCfg,
+		ActiveCheck: checker,
+	}
+
+	// apps inspect with trailing slash on bundle path.
+	inspectOut, err := runCLICommand(t, deps, "apps", "inspect", appABundle+"/", "--json")
+	if err != nil {
+		t.Fatalf("apps inspect path failed: %v", err)
+	}
+	var appAInfo apps.AppInfo
+	if err := json.Unmarshal([]byte(inspectOut), &appAInfo); err != nil {
+		t.Fatalf("invalid inspect JSON: %v", err)
+	}
+	if len(appAInfo.SharedArtifacts) != 1 || appAInfo.SharedArtifacts[0].Path != sharedGroup {
+		t.Fatalf("AppA SharedArtifacts = %+v, want %s", appAInfo.SharedArtifacts, sharedGroup)
+	}
+	if len(appAInfo.SystemArtifacts) != 1 || appAInfo.SystemArtifacts[0].Path != sysDaemon {
+		t.Fatalf("AppA SystemArtifacts = %+v, want %s", appAInfo.SystemArtifacts, sysDaemon)
+	}
+
+	// Sole active target fails without --allow-active.
+	if _, err := runCLICommand(t, deps, "apps", "remove", "AppC", "--yes"); err == nil {
+		t.Fatalf("expected active AppC remove to fail without --allow-active")
+	}
+	if _, err := os.Stat(appCBundle); err != nil {
+		t.Fatalf("AppC bundle should remain when remove fails: %v", err)
+	}
+
+	// Multi-app remove skips active AppC while removing AppA (by name) and AppB (by path).
+	multiOut, err := runCLICommand(t, deps, "apps", "remove", "AppA", appBBundle+"/", appCBundle, "--yes")
+	if err != nil {
+		t.Fatalf("multi apps remove failed: %v", err)
+	}
+	if !strings.Contains(multiOut, "Skipped active app(s)") || !strings.Contains(multiOut, "skipped active: 1") {
+		t.Fatalf("expected skipped active summary in output, got: %q", multiOut)
+	}
+	for _, removed := range []string{appABundle, appAPref, appBBundle, appBPref} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed, stat err=%v", removed, err)
+		}
+	}
+	for _, kept := range []string{sharedGroup, sysDaemon, appCBundle, appCPref} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("expected %s to stay untouched, stat err=%v", kept, err)
+		}
+	}
+
+	// Active app succeeds with --allow-active.
+	if _, err := runCLICommand(t, deps, "apps", "remove", "AppC", "--allow-active", "--yes"); err != nil {
+		t.Fatalf("apps remove --allow-active failed: %v", err)
+	}
+	if _, err := os.Stat(appCBundle); !os.IsNotExist(err) {
+		t.Fatalf("expected AppC bundle to be removed with --allow-active")
+	}
+	if _, err := os.Stat(appCPref); !os.IsNotExist(err) {
+		t.Fatalf("expected AppC pref to be removed with --allow-active")
+	}
+}

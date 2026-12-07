@@ -797,3 +797,149 @@ func TestTUISessionFreedBytesAccumulation(t *testing.T) {
 		t.Fatalf("expected no post-exit summary on non-TTY writer, got %q", exitBuf.String())
 	}
 }
+
+type tuiMockActiveChecker struct {
+	procs map[string]bool
+}
+
+func (c tuiMockActiveChecker) ActiveProcess(names []string) (string, bool) {
+	for _, n := range names {
+		if c.procs[n] {
+			return n, true
+		}
+	}
+	return "", false
+}
+
+func (tuiMockActiveChecker) ActiveBrowserLock(string) (bool, string) {
+	return false, ""
+}
+
+func TestTUIAppsSharedSystemActiveAndPermErrors(t *testing.T) {
+	m, _, _ := buildTestModel(t)
+	m.activeTab = TabApps
+
+	bundlePath := "/Applications/Demo.app"
+	exclusivePath := "/Users/test/Library/Caches/com.example.Demo"
+	sharedPath := filepath.Join("/Users/test/Library/Group Containers", norm.NFD.String("공유그룹_데이터"))
+	sysPath := "/Library/LaunchDaemons/com.example.Demo.plist"
+
+	res := &apps.ScanResult{
+		Apps: []apps.AppInfo{{
+			Name:         "Demo App",
+			BundleID:     "com.example.Demo",
+			Executable:   "Demo",
+			BundlePath:   bundlePath,
+			BundleSize:   2 << 20,
+			TotalSize:    3 << 20,
+			Active:       true,
+			ActiveReason: "process Demo is running",
+			Artifacts: []apps.Artifact{
+				{Path: exclusivePath, Kind: "Caches", SizeBytes: 1 << 20},
+			},
+			SharedArtifacts: []apps.Artifact{
+				{
+					Path:       sharedPath,
+					Kind:       "Group Containers",
+					SizeBytes:  4 << 20,
+					SharedWith: []string{norm.NFD.String("동반앱이름")},
+				},
+			},
+			SystemArtifacts: []apps.Artifact{
+				{Path: sysPath, Kind: "System LaunchDaemons", SizeBytes: 4096},
+			},
+		}},
+		PermissionErrors: 3,
+	}
+
+	next, _ := m.Update(appsScanDoneMsg{Result: res, Gen: m.gens["apps"]})
+	m = next.(Model)
+
+	if !strings.Contains(m.toast, "Full Disk Access") || !strings.Contains(m.toast, "3") {
+		t.Fatalf("expected FDA toast with count 3, got %q", m.toast)
+	}
+
+	for _, sz := range []struct{ w, h int }{{80, 24}, {100, 28}, {140, 40}} {
+		next, _ = m.Update(tea.WindowSizeMsg{Width: sz.w, Height: sz.h})
+		m = next.(Model)
+		v := m.View()
+		assertViewFitsBounds(t, fmt.Sprintf("apps_enhanced_%dx%d", sz.w, sz.h), v, sz.w, sz.h)
+		if !norm.NFC.IsNormalString(v) {
+			t.Fatalf("apps_enhanced_%dx%d emitted non-NFC output", sz.w, sz.h)
+		}
+	}
+
+	view := m.View()
+	for _, token := range []string{"PermErr: 3", "[ACTIVE]", "[SHARED]", "[SYSTEM]"} {
+		if !strings.Contains(view, token) {
+			t.Fatalf("apps view missing %q:\n%s", token, view)
+		}
+	}
+
+	// Focus artifacts pane and try toggling [SHARED] (index 2) and [SYSTEM] (index 3).
+	next, _ = m.Update(keyType(tea.KeyEnter))
+	m = next.(Model)
+	if !m.apps.focusArtifacts {
+		t.Fatalf("expected artifacts pane focus after Enter")
+	}
+
+	next, _ = m.Update(keyRune('j'))
+	m = next.(Model)
+	next, _ = m.Update(keyRune('j'))
+	m = next.(Model)
+	next, _ = m.Update(keyRune(' '))
+	m = next.(Model)
+	if m.apps.checked[sharedPath] {
+		t.Fatalf("shared artifact must not be selectable")
+	}
+	if !strings.Contains(strings.ToLower(m.toast), "shared") {
+		t.Fatalf("expected shared protection toast, got %q", m.toast)
+	}
+
+	next, _ = m.Update(keyRune('j'))
+	m = next.(Model)
+	next, _ = m.Update(keyRune(' '))
+	m = next.(Model)
+	if m.apps.checked[sysPath] {
+		t.Fatalf("system artifact must not be selectable")
+	}
+	if !strings.Contains(strings.ToLower(m.toast), "system") {
+		t.Fatalf("expected system read-only toast, got %q", m.toast)
+	}
+
+	// Press 'c' for data-only -> only exclusive Library artifact is checked.
+	next, _ = m.Update(keyRune('c'))
+	m = next.(Model)
+	if !m.apps.checked[exclusivePath] {
+		t.Fatalf("expected exclusive artifact to be checked on 'c'")
+	}
+	if m.apps.checked[bundlePath] || m.apps.checked[sharedPath] || m.apps.checked[sysPath] {
+		t.Fatalf("unexpected checked entries on 'c': %+v", m.apps.checked)
+	}
+
+	// Clear checks and verify unchecked fallback omits shared/system items.
+	next, _ = m.Update(keyRune('u'))
+	m = next.(Model)
+	fallback := m.apps.allCheckedTargets()
+	if len(fallback) != 2 {
+		t.Fatalf("fallback targets len = %d, want 2 (bundle + exclusive): %+v", len(fallback), fallback)
+	}
+	for _, tgt := range fallback {
+		if tgt.Path == sharedPath || tgt.Path == sysPath {
+			t.Fatalf("read-only path leaked into delete targets: %s", tgt.Path)
+		}
+	}
+
+	// Pressing 'd' on an active app opens ConfirmModal with CustomWarning.
+	m.cfg.ActiveCheck = tuiMockActiveChecker{procs: map[string]bool{"Demo": true}}
+	next, _ = m.Update(keyRune('d'))
+	m = next.(Model)
+	if !m.modal.Active || !m.modal.CustomWarning {
+		t.Fatalf("expected ConfirmModal Active=true CustomWarning=true, got Active=%t CustomWarning=%t", m.modal.Active, m.modal.CustomWarning)
+	}
+	modalView := m.View()
+	if !strings.Contains(modalView, "Active app running") || !strings.Contains(modalView, "Demo") {
+		t.Fatalf("modal view missing active app warning:\n%s", modalView)
+	}
+	assertViewFitsBounds(t, "apps_active_modal", modalView, 140, 40)
+}

@@ -22,15 +22,16 @@ type DeleteTarget struct {
 
 // ConfirmModal renders a Trash or permanent delete confirmation dialog.
 type ConfirmModal struct {
-	Active     bool
-	Mode       fsutil.DeleteMode
-	ActionTag  string
-	Title      string
-	Warning    string
-	Items      []DeleteTarget
-	TotalBytes int64
-	Input      textinput.Model
-	ErrMsg     string
+	Active        bool
+	Mode          fsutil.DeleteMode
+	ActionTag     string
+	Title         string
+	Warning       string
+	CustomWarning bool
+	Items         []DeleteTarget
+	TotalBytes    int64
+	Input         textinput.Model
+	ErrMsg        string
 }
 
 // NewConfirmModal initializes a reusable confirmation modal.
@@ -44,11 +45,22 @@ func NewConfirmModal() ConfirmModal {
 
 // OpenTrash opens a Move to Trash confirmation dialog.
 func (m *ConfirmModal) OpenTrash(actionTag, title string, items []DeleteTarget) {
+	m.OpenTrashWithWarning(actionTag, title, "", items)
+}
+
+// OpenTrashWithWarning opens a Move to Trash confirmation dialog with an optional custom warning.
+func (m *ConfirmModal) OpenTrashWithWarning(actionTag, title, warning string, items []DeleteTarget) {
 	m.Active = true
 	m.Mode = fsutil.ModeTrash
 	m.ActionTag = actionTag
 	m.Title = title
-	m.Warning = "Items move to the macOS Trash folder."
+	if strings.TrimSpace(warning) != "" {
+		m.Warning = warning
+		m.CustomWarning = true
+	} else {
+		m.Warning = "Items move to the macOS Trash folder."
+		m.CustomWarning = false
+	}
 	m.Items = items
 	m.TotalBytes = sumTargets(items)
 	m.ErrMsg = ""
@@ -66,6 +78,7 @@ func (m *ConfirmModal) OpenPermanent(actionTag, title, warning string, items []D
 		warning = "Permanent delete cannot restore files."
 	}
 	m.Warning = warning
+	m.CustomWarning = false
 	m.Items = items
 	m.TotalBytes = sumTargets(items)
 	m.ErrMsg = ""
@@ -76,6 +89,7 @@ func (m *ConfirmModal) OpenPermanent(actionTag, title, warning string, items []D
 // Close hides the modal and clears state.
 func (m *ConfirmModal) Close() {
 	m.Active = false
+	m.CustomWarning = false
 	m.Items = nil
 	m.ErrMsg = ""
 	m.Input.Blur()
@@ -132,11 +146,25 @@ func (m *ConfirmModal) View(width, height int) string {
 		headerStyle = badgeTrashStyle
 	}
 
+	boxWidth := 68
+	if width > 0 && width-6 < boxWidth {
+		boxWidth = width - 6
+	}
+	if boxWidth < 34 {
+		boxWidth = 34
+	}
+
+	warnStyle := lipgloss.NewStyle().Width(boxWidth - 4)
+	if m.CustomWarning {
+		warnStyle = toastErrorStyle.Width(boxWidth - 4)
+	}
+	warnText := warnStyle.Render(format.SanitizeDisplay(m.Warning))
+
 	lines := []string{
 		headerStyle.Render(m.Title),
 		"",
 		fmt.Sprintf("Items: %d   Total: %s", len(m.Items), format.FormatBytes(m.TotalBytes)),
-		m.Warning,
+		warnText,
 		"",
 	}
 
@@ -160,14 +188,6 @@ func (m *ConfirmModal) View(width, height int) string {
 		if m.ErrMsg != "" {
 			lines = append(lines, toastErrorStyle.Render(m.ErrMsg))
 		}
-	}
-
-	boxWidth := 68
-	if width > 0 && width-6 < boxWidth {
-		boxWidth = width - 6
-	}
-	if boxWidth < 34 {
-		boxWidth = 34
 	}
 
 	box := lipgloss.NewStyle().
